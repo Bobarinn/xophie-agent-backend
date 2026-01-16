@@ -80,3 +80,5 @@ If you want to ensure logos are publicly readable, add this bucket policy:
 - Invalidate cache on PATCH update
 - Cache key: `get_organization:{organization_id}`
 
+
+

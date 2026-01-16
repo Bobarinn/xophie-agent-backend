@@ -28,3 +28,5 @@ CREATE INDEX IF NOT EXISTS idx_providers_service_type_ids ON providers USING GIN
 -- Add comment
 COMMENT ON COLUMN providers.service_type_ids IS 'Array of service_type_id UUIDs from service_types table';
 
+
+

@@ -191,3 +191,5 @@ async def rerank_results(
         # Fallback to original ranking
         return candidates[:top_k]
 
+
+

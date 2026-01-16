@@ -443,3 +443,5 @@ The frontend should:
 3. **Handle reconnection** gracefully
 4. **Show loading states** during refetches
 
+
+

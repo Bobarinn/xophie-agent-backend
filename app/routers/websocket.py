@@ -4,6 +4,8 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, st
 from app.auth.deps import get_current_user_context, UserContext
 from app.auth.jwt import verify_jwt
 from app.utils.websocket_manager import manager
+from app.utils.rate_limiter import RateLimitRule, get_rate_limiter
+from app.config import settings
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
 
@@ -29,6 +31,8 @@ async def websocket_updates(websocket: WebSocket):
     # Accept the WebSocket connection first (required before any operations)
     await websocket.accept()
     
+    rate_limiter = get_rate_limiter()
+
     try:
         # Get token from query parameters
         token = websocket.query_params.get("token")
@@ -72,6 +76,32 @@ async def websocket_updates(websocket: WebSocket):
             )
             return
 
+        if rate_limiter.enabled:
+            client_ip = websocket.client.host if websocket.client else "unknown"
+            connection_rules = [
+                RateLimitRule(
+                    name="ws_conn_ip",
+                    limit=settings.rate_limit_ws_connections_per_minute,
+                    window_seconds=settings.rate_limit_window_seconds,
+                    key_type="ip",
+                ),
+                RateLimitRule(
+                    name="ws_conn_user",
+                    limit=settings.rate_limit_ws_connections_per_minute,
+                    window_seconds=settings.rate_limit_window_seconds,
+                    key_type="user",
+                ),
+            ]
+            for rule in connection_rules:
+                key = client_ip if rule.key_type == "ip" else user_id
+                outcome = await rate_limiter.check_ws(rule, key)
+                if outcome.limited:
+                    await websocket.close(
+                        code=status.WS_1008_POLICY_VIOLATION,
+                        reason="WebSocket rate limit exceeded",
+                    )
+                    return
+
         # Add to connection manager (connection already accepted above)
         if organization_id not in manager.connections:
             manager.connections[organization_id] = set()
@@ -101,6 +131,32 @@ async def websocket_updates(websocket: WebSocket):
             while True:
                 # Wait for messages from client (ping/pong, or other messages)
                 data = await websocket.receive_text()
+
+                if rate_limiter.enabled:
+                    client_ip = websocket.client.host if websocket.client else "unknown"
+                    message_rules = [
+                        RateLimitRule(
+                            name="ws_msg_ip",
+                            limit=settings.rate_limit_ws_messages_per_minute,
+                            window_seconds=settings.rate_limit_window_seconds,
+                            key_type="ip",
+                        ),
+                        RateLimitRule(
+                            name="ws_msg_user",
+                            limit=settings.rate_limit_ws_messages_per_minute,
+                            window_seconds=settings.rate_limit_window_seconds,
+                            key_type="user",
+                        ),
+                    ]
+                    for rule in message_rules:
+                        key = client_ip if rule.key_type == "ip" else user_id
+                        outcome = await rate_limiter.check_ws(rule, key)
+                        if outcome.limited:
+                            await websocket.close(
+                                code=status.WS_1008_POLICY_VIOLATION,
+                                reason="WebSocket message rate limit exceeded",
+                            )
+                            return
                 
                 # Handle ping messages (keep-alive)
                 if data == "ping":

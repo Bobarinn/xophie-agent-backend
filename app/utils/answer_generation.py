@@ -97,3 +97,5 @@ Based on the context above, provide a comprehensive answer to the question. If t
         # Fallback: return a summary of retrieved documents
         return f"I found {len(retrieved_documents)} relevant document(s), but encountered an error generating a synthesized answer. Here are the key excerpts:\n\n" + "\n\n".join([doc.get("content", "")[:200] + "..." for doc in retrieved_documents[:3]])
 
+
+

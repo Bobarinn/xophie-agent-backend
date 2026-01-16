@@ -242,3 +242,5 @@ class ServiceTypeForAgent(BaseModel):
     preparation_instructions: Optional[str] = None
     follow_up_days: Optional[int] = None
 
+
+

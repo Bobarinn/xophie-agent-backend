@@ -36,3 +36,5 @@ CREATE INDEX IF NOT EXISTS idx_appointments_service_type_id ON appointments(serv
 COMMENT ON COLUMN appointments.service_type_id IS 'UUID reference to service_types table';
 COMMENT ON COLUMN appointments.service_type_legacy IS 'DEPRECATED: Legacy text-based service type. Migrate to service_type_id';
 
+
+

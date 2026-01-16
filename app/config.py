@@ -47,6 +47,21 @@ class Settings(BaseSettings):
     app_env: str = "development"
     cors_origins: str = "http://localhost:3000"
 
+    # Rate limiting
+    rate_limit_enabled: bool = True
+    rate_limit_redis_url: str | None = None
+    rate_limit_window_seconds: int = 60
+    rate_limit_ip_per_minute: int = 120
+    rate_limit_user_per_minute: int = 600
+    rate_limit_login_ip_per_minute: int = 5
+    rate_limit_kb_search_per_minute: int = 20
+    rate_limit_kb_upload_per_minute: int = 5
+    rate_limit_webhook_ip_per_minute: int = 600
+    rate_limit_agent_api_key_per_minute: int = 300
+    rate_limit_summary_generate_per_minute: int = 10
+    rate_limit_ws_connections_per_minute: int = 10
+    rate_limit_ws_messages_per_minute: int = 120
+
     @property
     def cors_origins_list(self) -> List[str]:
         """Parse CORS origins from comma-separated string."""

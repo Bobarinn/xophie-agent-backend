@@ -1,6 +1,7 @@
 """FastAPI application main entry point."""
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from app.utils.rate_limiter import RateLimitMiddleware, get_rate_limiter
 from app.config import settings
 from app.routers import (
     health,
@@ -28,6 +29,12 @@ app = FastAPI(
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+)
+
+# Configure rate limiting (added before CORS so CORS headers are preserved)
+app.add_middleware(
+    RateLimitMiddleware,
+    rate_limiter=get_rate_limiter(),
 )
 
 # Configure CORS
