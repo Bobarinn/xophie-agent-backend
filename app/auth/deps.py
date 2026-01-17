@@ -19,6 +19,7 @@ class UserContext(BaseModel):
     user_id: str
     organization_id: Optional[str]
     role: str
+    default_location_id: Optional[str] = None
     access_token: str  # For making Supabase requests
 
 
@@ -79,7 +80,7 @@ async def get_current_user_context(
             "Authorization": f"Bearer {token}",
             "Prefer": "return=representation",
         }
-        params = {"id": f"eq.{user_id}", "select": "id,organization_id,role"}
+        params = {"id": f"eq.{user_id}", "select": "id,organization_id,role,default_location_id"}
 
         response = await client.get(profile_url, headers=headers, params=params)
         response.raise_for_status()
@@ -94,11 +95,13 @@ async def get_current_user_context(
         profile = profiles[0]
         organization_id = profile.get("organization_id")
         role = profile.get("role", "receptionist")
+        default_location_id = profile.get("default_location_id")
 
     return UserContext(
         user_id=user_id,
         organization_id=organization_id,
         role=role,
+        default_location_id=str(default_location_id) if default_location_id else None,
         access_token=token,
     )
 

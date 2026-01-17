@@ -318,6 +318,38 @@ def get_rate_limiter() -> RateLimiter:
                 key_type="user",
             )
         ],
+        ("POST", "/locations"): [
+            RateLimitRule(
+                name="location_create_user",
+                limit=10,
+                window_seconds=settings.rate_limit_window_seconds,
+                key_type="user",
+            )
+        ],
+        ("POST", "/locations/*/users"): [
+            RateLimitRule(
+                name="location_assign_user",
+                limit=30,
+                window_seconds=settings.rate_limit_window_seconds,
+                key_type="user",
+            )
+        ],
+        ("GET", "/analytics/organization"): [
+            RateLimitRule(
+                name="analytics_org_wide",
+                limit=20,
+                window_seconds=settings.rate_limit_window_seconds,
+                key_type="user",
+            )
+        ],
+        ("GET", "/analytics/locations"): [
+            RateLimitRule(
+                name="analytics_locations",
+                limit=20,
+                window_seconds=settings.rate_limit_window_seconds,
+                key_type="user",
+            )
+        ],
     }
 
     exempt_paths = [

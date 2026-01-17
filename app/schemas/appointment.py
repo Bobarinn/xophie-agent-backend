@@ -61,6 +61,9 @@ class AppointmentBase(BaseModel):
     service_type_id: UUID = Field(
         description="UUID of the service type from service_types table",
     )
+    location_id: UUID = Field(
+        description="Location ID for this appointment",
+    )
     agent_id: Optional[str] = Field(
         default=None,
         description="ID of the agent that booked this appointment (if any)",
@@ -145,6 +148,10 @@ class AppointmentUpdate(BaseModel):
     agent_id: Optional[str] = Field(
         default=None,
     )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this appointment",
+    )
 
     @field_validator('appointment_date', mode='before')
     @classmethod
@@ -223,5 +230,71 @@ class Appointment(BaseModel):
         description="DEPRECATED: Legacy text-based service type. Use service_type instead.",
     )
     agent_id: Optional[str] = None
+    location_id: UUID
     status: str = "scheduled"
     created_at: datetime
+
+
+# =============================================================================
+# EMBEDDED SCHEMAS FOR APPOINTMENT DETAIL VIEW
+# =============================================================================
+
+class AppointmentPatient(BaseModel):
+    """Embedded patient info for appointment detail response."""
+    patient_id: UUID
+    full_name: str
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    date_of_birth: Optional[date] = None
+    address: Optional[str] = None
+    insurance_provider: Optional[str] = None
+    insurance_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class AppointmentCallSummary(BaseModel):
+    """Embedded call summary for appointment detail response."""
+    call_id: UUID
+    from_phone: str
+    to_phone: str
+    status: str
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    duration_seconds: Optional[int] = None
+    summary: Optional[str] = None
+    has_transcript: bool = False
+
+
+class AppointmentDetail(BaseModel):
+    """
+    Extended appointment response with patient and call details.
+    
+    Used for the single appointment detail endpoint to provide
+    all related information in one request.
+    """
+    model_config = ConfigDict(from_attributes=True)
+
+    # Core appointment fields
+    appointment_id: UUID
+    organization_id: UUID
+    patient_id: UUID
+    provider_id: UUID
+    appointment_date: date
+    appointment_time: time
+    service_type_id: Optional[UUID] = None
+    service_type: Optional[AppointmentServiceType] = None
+    service_type_legacy: Optional[str] = None
+    agent_id: Optional[str] = None
+    location_id: UUID
+    status: str = "scheduled"
+    created_at: datetime
+    
+    # Expanded related entities
+    patient: Optional[AppointmentPatient] = Field(
+        default=None,
+        description="Patient details for this appointment",
+    )
+    call: Optional[AppointmentCallSummary] = Field(
+        default=None,
+        description="Call that booked this appointment (if agent_id matches)",
+    )

@@ -59,6 +59,9 @@ class ProviderBase(BaseModel):
             "tuesday": {"start": "09:00", "end": "17:00"},
         }],
     )
+    location_id: UUID = Field(
+        description="Location ID for this provider",
+    )
 
     @field_validator('name', mode='before')
     @classmethod
@@ -184,6 +187,10 @@ class ProviderUpdate(BaseModel):
     working_hours: Optional[Dict[str, Any]] = Field(
         default=None,
     )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this provider",
+    )
 
     @field_validator('name', mode='before')
     @classmethod
@@ -286,4 +293,5 @@ class Provider(BaseModel):
         description="DEPRECATED: Legacy text-based service types. Use service_types instead.",
     )
     working_hours: Dict[str, Any] = Field(default_factory=dict)
+    location_id: UUID
     created_at: datetime

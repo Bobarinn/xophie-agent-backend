@@ -3,6 +3,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from uuid import UUID
 from typing import Optional, List, Dict
+from pydantic import BaseModel, Field
 try:
     import numpy as np
 except ImportError:
@@ -10,6 +11,8 @@ except ImportError:
     np = None
 
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
+from app.auth.location_access import build_location_filters, ensure_location_access
+from app.auth.api_key import verify_agent_api_key
 from app.schemas.knowledge_base import (
     KnowledgeBase,
     KnowledgeBaseCreate,
@@ -46,10 +49,147 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/knowledge-base", tags=["knowledge-base"])
 
 
+# =============================================================================
+# AGENT SCHEMAS & ENDPOINTS
+# =============================================================================
+
+class KnowledgeAgentSearchRequest(BaseModel):
+    """Request for agent knowledge base search."""
+    organization_id: str = Field(description="Organization UUID")
+    location_id: str = Field(description="Location UUID")
+    query: str = Field(min_length=1, max_length=1000, description="Search query")
+    limit: int = Field(default=5, ge=1, le=20, description="Max results to return")
+
+
+class KnowledgeAgentSearchResult(BaseModel):
+    """Single search result for agent."""
+    document_id: Optional[UUID] = None
+    topic: Optional[str] = None
+    content: str
+    relevance_score: float
+
+
+class KnowledgeAgentSearchResponse(BaseModel):
+    """Response for agent knowledge search."""
+    results: List[KnowledgeAgentSearchResult]
+    total_count: int
+
+
+@router.post(
+    "/agent/search",
+    response_model=KnowledgeAgentSearchResponse,
+    dependencies=[Depends(verify_agent_api_key)],
+    tags=["agent"],
+)
+async def search_knowledge_base_for_agent(data: KnowledgeAgentSearchRequest):
+    """
+    Search knowledge base for policy/FAQ information.
+    
+    **Authentication:** Requires X-API-Key header with valid agent API key.
+    
+    **Features:**
+    - Vector similarity search using embeddings
+    - Returns relevant chunks with relevance scores
+    - Optimized for quick lookup during calls
+    
+    **Use Cases:**
+    - "What insurance do we accept?"
+    - "What are your office hours?"
+    - "Do you offer payment plans?"
+    """
+    if not settings.openai_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OpenAI API key not configured for embeddings",
+        )
+    
+    try:
+        # Generate query embedding
+        query_embedding = await generate_query_embedding(data.query)
+        
+        async with get_admin_scoped_client() as client:
+            try:
+                # Use the RPC function for vector search
+                vector_results = await client.rpc(
+                    "search_knowledge_base",
+                    {
+                        "query_embedding": query_embedding,
+                        "org_id": data.organization_id,
+                        "location_id": data.location_id,
+                        "match_limit": data.limit * 2,  # Get extra for filtering
+                    }
+                )
+                vector_results = [
+                    r for r in vector_results
+                    if str(r.get("location_id")) == data.location_id
+                ]
+            except Exception as e:
+                logger.warning(f"RPC search failed, falling back: {str(e)}")
+                # Fallback: Python-based search
+                all_entries = await client.select(
+                    "knowledge_base",
+                    filters={"organization_id": data.organization_id, "location_id": data.location_id},
+                )
+                
+                entries_with_embeddings = [e for e in all_entries if e.get("embedding")]
+                
+                if not entries_with_embeddings:
+                    return KnowledgeAgentSearchResponse(results=[], total_count=0)
+                
+                if np is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="numpy required for vector search",
+                    )
+                
+                vector_results = []
+                for entry in entries_with_embeddings:
+                    embedding = entry.get("embedding")
+                    if embedding:
+                        similarity = np.dot(query_embedding, embedding) / (
+                            np.linalg.norm(query_embedding) * np.linalg.norm(embedding)
+                        )
+                        vector_results.append({
+                            **entry,
+                            "similarity": float(similarity)
+                        })
+                
+                vector_results.sort(key=lambda x: x.get("similarity", 0), reverse=True)
+        
+        # Format results
+        results = []
+        for r in vector_results[:data.limit]:
+            results.append(KnowledgeAgentSearchResult(
+                document_id=UUID(r["document_id"]) if r.get("document_id") else None,
+                topic=r.get("topic"),
+                content=r.get("content", ""),
+                relevance_score=round(r.get("similarity", 0.0), 3),
+            ))
+        
+        return KnowledgeAgentSearchResponse(
+            results=results,
+            total_count=len(results),
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Agent KB search error: {str(e)}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Search failed: {str(e)}",
+        )
+
+
+# =============================================================================
+# USER ENDPOINTS
+# =============================================================================
+
 @router.get("", response_model=PaginatedResponse[KnowledgeBase])
 async def list_knowledge_base_entries(
     topic: Optional[str] = None,
     file_name: Optional[str] = None,
+    location_id: Optional[UUID] = None,
     pagination: PaginationParams = Depends(),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("kb:read")),
@@ -66,7 +206,12 @@ async def list_knowledge_base_entries(
         )
 
     async with get_user_scoped_client(user.access_token) as client:
-        filters = {"organization_id": str(user.organization_id)}
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters = {"organization_id": str(user.organization_id), **location_filters}
         
         # Add optional filters
         if topic:
@@ -120,6 +265,7 @@ async def list_knowledge_base_entries(
 async def list_documents(
     document_type: Optional[str] = None,  # Filter: 'file' or 'text'
     topic: Optional[str] = None,  # Filter by topic
+    location_id: Optional[UUID] = None,
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("kb:read")),
 ):
@@ -141,7 +287,12 @@ async def list_documents(
         )
 
     async with get_user_scoped_client(user.access_token) as client:
-        filters = {"organization_id": str(user.organization_id), "status": "active"}
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters = {"organization_id": str(user.organization_id), "status": "active", **location_filters}
         
         if document_type and document_type in ['file', 'text']:
             filters["document_type"] = document_type
@@ -172,6 +323,7 @@ async def list_documents(
             "file_storage_url": doc.get("file_storage_url"),
             "original_text_preview": None,
             "topic": doc.get("topic"),
+            "location_id": doc.get("location_id"),
             "chunk_count": doc.get("chunk_count", 0),
             "created_at": doc["created_at"],
             "updated_at": doc["updated_at"],
@@ -191,6 +343,7 @@ async def list_documents(
 async def upload_file(
     file: UploadFile = File(...),
     topic: Optional[str] = Form(None),
+    location_id: Optional[str] = Form(None),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("kb:write")),
 ):
@@ -237,6 +390,9 @@ async def upload_file(
         )
     
     try:
+        async with get_user_scoped_client(user.access_token) as client:
+            if location_id:
+                await ensure_location_access(user, client, location_id)
         # Process file based on type (using file_bytes for text extraction)
         logger.info(f"Processing {file_ext} file: {file.filename} ({file_size} bytes)")
         
@@ -290,6 +446,7 @@ async def upload_file(
                 "chunk_count": chunk_count,
                 "status": "active",
                 "created_by": str(user.user_id) if user.user_id else None,
+                "location_id": location_id,
                 # file_storage_url will be set after S3 upload
             }
             
@@ -365,6 +522,7 @@ async def upload_file(
                             "chunk_count": chunk_count,
                             "page_number": chunk.metadata.get("page_number"),
                             "embedding": embedding,
+                            "location_id": location_id,
                         }
                         batch_data.append(entry_data)
                     
@@ -499,6 +657,9 @@ async def create_text_entry(
     embeddings = await generate_embeddings(chunk_texts)
     
     # Store document and chunks in database
+    async with get_user_scoped_client(user.access_token) as client:
+        if data.location_id:
+            await ensure_location_access(user, client, str(data.location_id))
     async with get_admin_scoped_client() as client:
         # Step 1: Create document record first
         document_data = {
@@ -509,6 +670,7 @@ async def create_text_entry(
             "chunk_count": chunk_count,
             "status": "active",
             "created_by": str(user.user_id) if user.user_id else None,
+            "location_id": str(data.location_id) if data.location_id else None,
         }
         
         documents = await client.insert("knowledge_base_documents", document_data)
@@ -537,6 +699,7 @@ async def create_text_entry(
                     "chunk_index": 0,
                     "chunk_count": 1,
                     "embedding": embeddings[0],
+                    "location_id": str(data.location_id) if data.location_id else None,
                 }
                 entries = await client.insert("knowledge_base", entry_data)
                 if entries:
@@ -558,6 +721,7 @@ async def create_text_entry(
                             "chunk_index": batch_start + idx,
                             "chunk_count": chunk_count,
                             "embedding": embedding,
+                            "location_id": str(data.location_id) if data.location_id else None,
                         }
                         batch_data.append(entry_data)
                     
@@ -610,7 +774,8 @@ async def _search_with_query(
     access_token: str,
     limit: int,
     use_hybrid_search: bool,
-    alpha: float
+    alpha: float,
+    location_id: Optional[str] = None,
 ) -> List[Dict]:
     """
     Internal helper: Perform vector search with a single query.
@@ -630,16 +795,28 @@ async def _search_with_query(
                     "match_limit": limit * 3,  # Get more for reranking
                 }
             )
+            if location_id:
+                vector_results = [
+                    r for r in vector_results
+                    if str(r.get("location_id")) == location_id
+                ]
             logger.debug(f"Vector search for '{query[:50]}' returned {len(vector_results)} results")
         except Exception as e:
             logger.warning(f"RPC function call failed, falling back to Python search: {str(e)}")
             # Fallback: fetch all and do vector search in Python (less efficient)
+            filters = {"organization_id": str(org_id)}
+            if location_id:
+                filters["location_id"] = location_id
             all_entries = await client.select(
                 "knowledge_base",
-                filters={"organization_id": str(org_id)},
+                filters=filters,
             )
             
             entries_with_embeddings = [e for e in all_entries if e.get("embedding")]
+            if data.location_id:
+                entries_with_embeddings = [
+                    e for e in entries_with_embeddings if str(e.get("location_id")) == data.location_id
+                ]
             
             if not entries_with_embeddings:
                 return []
@@ -663,7 +840,7 @@ async def _search_with_query(
                         **entry,
                         "similarity": float(similarity)
                     })
-            
+
             # Sort by similarity
             vector_results.sort(key=lambda x: x.get("similarity", 0), reverse=True)
             vector_results = vector_results[:limit * 3]
@@ -674,9 +851,12 @@ async def _search_with_query(
     # Apply hybrid search if enabled
     if use_hybrid_search:
         async with get_user_scoped_client(access_token) as client:
+            filters = {"organization_id": str(org_id)}
+            if request.location_id:
+                filters["location_id"] = str(request.location_id)
             all_documents = await client.select(
                 "knowledge_base",
-                filters={"organization_id": str(org_id)},
+                filters=filters,
             )
         
         candidates = await hybrid_search(
@@ -738,6 +918,10 @@ async def search_knowledge_base_advanced(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="OpenAI API key not configured"
         )
+
+    if request.location_id:
+        async with get_user_scoped_client(user.access_token) as client:
+            await ensure_location_access(user, client, str(request.location_id))
     
     try:
         logger.info(f"🔍 Advanced RAG search for query: {request.query[:100]}")
@@ -776,7 +960,8 @@ async def search_knowledge_base_advanced(
                 access_token=user.access_token,
                 limit=request.limit,
                 use_hybrid_search=request.use_hybrid_search,
-                alpha=request.alpha
+                alpha=request.alpha,
+                location_id=str(request.location_id) if request.location_id else None,
             )
             
             # Deduplicate by document ID while preserving best scores
@@ -1056,6 +1241,8 @@ async def update_knowledge_base_entry(
             )
         
         update_data = data.model_dump(exclude_unset=True)
+        if "location_id" in update_data and update_data["location_id"]:
+            await ensure_location_access(user, client, str(update_data["location_id"]))
         
         # If content was updated, regenerate embeddings
         if "content" in update_data and settings.openai_api_key:
@@ -1193,6 +1380,8 @@ async def delete_document(
             )
         
         document = documents[0]
+        if document.get("location_id"):
+            await ensure_location_access(user, client, str(document.get("location_id")))
         chunk_count = document.get("chunk_count", 0)
         file_storage_url = document.get("file_storage_url")
         
@@ -1449,6 +1638,8 @@ async def update_document(
             )
         
         existing_doc = documents[0]
+        if existing_doc.get("location_id"):
+            await ensure_location_access(user, client, str(existing_doc.get("location_id")))
         document_type = existing_doc.get("document_type")
         
         # Prepare update data

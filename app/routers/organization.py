@@ -115,6 +115,29 @@ async def onboard_organization(
         if user_email:
             profile_update_data["email"] = user_email
 
+        # Create default location
+        location_name = f"{data.name} - Main Location"
+        locations = await admin_client.insert(
+            "locations",
+            {
+                "organization_id": org_id,
+                "name": location_name,
+                "timezone": data.timezone,
+                "is_active": True,
+                "is_default": True,
+            },
+        )
+        if not locations:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create default location",
+            )
+        default_location = locations[0]
+        default_location_id = default_location["location_id"]
+
+        # Store default_location_id on profile
+        profile_update_data["default_location_id"] = default_location_id
+
         if existing_profiles:
             # Update existing profile with org_id and role
             await admin_client.update(
@@ -142,6 +165,7 @@ async def onboard_organization(
             {
                 "agent_id": agent_id,
                 "organization_id": org_id,
+                "location_id": default_location_id,
                 "agent_name": agent_name,
                 "office_name": data.name,
                 "system_prompt": "You are a helpful dental office assistant.",

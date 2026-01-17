@@ -7,13 +7,13 @@ quickly understand the outcome and key details of patient calls.
 """
 import json
 import logging
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Any, Tuple
 from datetime import datetime
 from openai import AsyncOpenAI
 
 from app.config import settings
 from app.supabase.client import get_admin_scoped_client
-from app.utils.cache import _cache, entity_cache_key, CACHE_TTL
+from app.utils.cache import _cache, entity_cache_key
 from app.utils.websocket_manager import manager as ws_manager
 
 logger = logging.getLogger(__name__)
@@ -123,7 +123,7 @@ async def generate_call_summary(call_id: str) -> Tuple[bool, str, Optional[str]]
         transcript_text = _extract_transcript_text(transcript_content, transcript_type)
         
         if not transcript_text or len(transcript_text.strip()) < 20:
-            return (False, f"Transcript content too short or empty", None)
+            return (False, "Transcript content too short or empty", None)
         
         # Step 5: Generate summary using OpenAI
         try:

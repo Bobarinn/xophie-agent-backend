@@ -1,9 +1,13 @@
 """Agent routes with caching and real-time updates."""
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Optional
+from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
+from app.auth.location_access import build_location_filters, ensure_location_access
+from app.auth.api_key import verify_agent_api_key
 from app.schemas.agent import Agent, AgentCreate, AgentUpdate
-from app.supabase.client import get_user_scoped_client
+from app.supabase.client import get_user_scoped_client, get_admin_scoped_client
 from app.utils.logging import log_audit
 from app.utils.websocket_manager import manager as ws_manager
 from app.utils.cache import (
@@ -16,6 +20,146 @@ from app.utils.cache import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agents", tags=["agents"])
+
+
+# =============================================================================
+# AGENT ENDPOINT SCHEMAS
+# =============================================================================
+
+class AgentConfigOrganization(BaseModel):
+    """Organization details for agent config."""
+    name: Optional[str] = None
+    timezone: Optional[str] = None
+    transfer_number: Optional[str] = None
+    phone: Optional[str] = None
+    address: Optional[str] = None
+    email: Optional[str] = None
+
+
+class AgentConfigLocation(BaseModel):
+    """Location details for agent config."""
+    name: Optional[str] = None
+    timezone: Optional[str] = None
+    phone_number: Optional[str] = None
+    address: Optional[str] = None
+    email: Optional[str] = None
+
+
+class AgentConfigResponse(BaseModel):
+    """Response for agent config endpoint."""
+    agent_id: str
+    organization_id: str
+    location_id: Optional[str] = None
+    system_prompt: Optional[str] = None
+    first_message: Optional[str] = None
+    voice_id: Optional[str] = None
+    agent_name: Optional[str] = None
+    office_name: Optional[str] = None
+    organization: AgentConfigOrganization
+    location: Optional[AgentConfigLocation] = None
+
+
+# =============================================================================
+# AGENT CONFIG ENDPOINT
+# =============================================================================
+
+@router.get(
+    "/agent/config",
+    response_model=AgentConfigResponse,
+    dependencies=[Depends(verify_agent_api_key)],
+    tags=["agent"],
+)
+async def get_agent_config(
+    agent_id: str = Query(..., description="Agent ID"),
+):
+    """
+    Get agent configuration and organization details at call start.
+    
+    **Authentication:** Requires X-API-Key header with valid agent API key.
+    
+    **Use Case:** Called at the start of each call to get:
+    - Agent's system prompt and first message
+    - Voice ID for TTS
+    - Organization details (name, timezone, transfer number)
+    
+    This eliminates the need for the agent to directly query Supabase.
+    """
+    async with get_admin_scoped_client() as client:
+        # Fetch agent
+        agents = await client.select(
+            "agents",
+            filters={"agent_id": agent_id},
+            limit=1,
+        )
+        
+        if not agents:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Agent '{agent_id}' not found",
+            )
+        
+        agent = agents[0]
+        org_id = agent.get("organization_id")
+        location_id = agent.get("location_id")
+        if not location_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agent is missing location_id. Each agent must be assigned to a single location.",
+            )
+        
+        # Fetch organization details
+        org_data = AgentConfigOrganization()
+        if org_id:
+            orgs = await client.select(
+                "organizations",
+                filters={"organization_id": str(org_id)},
+                limit=1,
+            )
+            if orgs:
+                org = orgs[0]
+                org_data = AgentConfigOrganization(
+                    name=org.get("name"),
+                    timezone=org.get("timezone"),
+                    transfer_number=org.get("transfer_number"),
+                    phone=org.get("phone"),
+                    address=org.get("address"),
+                    email=org.get("email"),
+                )
+        
+        location_data = AgentConfigLocation()
+        if location_id:
+            locations = await client.select(
+                "locations",
+                filters={"location_id": str(location_id), "organization_id": str(org_id)},
+                limit=1,
+            )
+            if locations:
+                location = locations[0]
+                location_data = AgentConfigLocation(
+                    name=location.get("name"),
+                    timezone=location.get("timezone"),
+                    phone_number=location.get("phone_number"),
+                    address=location.get("address"),
+                    email=location.get("email"),
+                )
+
+        return AgentConfigResponse(
+            agent_id=agent["agent_id"],
+            organization_id=str(org_id) if org_id else "",
+            location_id=str(location_id) if location_id else None,
+            system_prompt=agent.get("system_prompt"),
+            first_message=agent.get("first_message"),
+            voice_id=agent.get("voice_id"),
+            agent_name=agent.get("agent_name"),
+            office_name=agent.get("office_name"),
+            organization=org_data,
+            location=location_data,
+        )
+
+
+# =============================================================================
+# USER ENDPOINTS
+# =============================================================================
 
 
 @router.get("", response_model=list[Agent])
@@ -46,9 +190,11 @@ async def list_agents(
 
     # Cache miss - fetch from database
     async with get_user_scoped_client(user.access_token) as client:
+        location_filters = await build_location_filters(user, client, None)
+        filters = {"organization_id": user.organization_id, **location_filters}
         agents = await client.select(
             "agents",
-            filters={"organization_id": user.organization_id},
+            filters=filters,
             order="created_at.desc",
         )
 
@@ -90,7 +236,12 @@ async def get_agent(
         agents = await client.select(
             "agents",
             filters={"agent_id": agent_id, "organization_id": user.organization_id},
+            limit=1,
         )
+        if agents:
+            agent_location_id = str(agents[0].get("location_id"))
+            if agent_location_id:
+                await ensure_location_access(user, client, agent_location_id)
 
     if not agents:
         raise HTTPException(
@@ -123,6 +274,7 @@ async def create_agent(
     agent_id = f"{user.organization_id}-{uuid.uuid4().hex[:8]}"
 
     async with get_user_scoped_client(user.access_token) as client:
+        await ensure_location_access(user, client, str(data.location_id))
         agents = await client.insert(
             "agents",
             {
@@ -155,9 +307,12 @@ async def create_agent(
             "system_prompt": agent_data.get("system_prompt"),
             "first_message": agent_data.get("first_message"),
             "voice_id": agent_data.get("voice_id"),
+            "location_id": str(agent_data.get("location_id")),
         },
         entity_type="agent",
         entity_id=agent_data["agent_id"],
+        location_id=str(agent_data.get("location_id")),
+        broadcast_scope="location",
     )
 
     return Agent(**agents[0])
@@ -180,6 +335,8 @@ async def update_agent(
     update_data = data.model_dump(exclude_unset=True)
 
     async with get_user_scoped_client(user.access_token) as client:
+        if data.location_id:
+            await ensure_location_access(user, client, str(data.location_id))
         agents = await client.update(
             "agents",
             {"agent_id": agent_id, "organization_id": user.organization_id},
@@ -216,9 +373,12 @@ async def update_agent(
             "first_message": agent_data.get("first_message"),
             "voice_id": agent_data.get("voice_id"),
             "changes": list(update_data.keys()),
+            "location_id": str(agent_data.get("location_id")),
         },
         entity_type="agent",
         entity_id=agent_data["agent_id"],
+        location_id=str(agent_data.get("location_id")),
+        broadcast_scope="location",
     )
 
     return Agent(**agents[0])

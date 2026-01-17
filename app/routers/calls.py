@@ -1,16 +1,22 @@
 """Call routes with caching and real-time updates."""
 import re
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, status, Header
 from uuid import UUID
 from datetime import datetime, timezone
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
+from app.auth.location_access import build_location_filters, ensure_location_access
 from app.auth.api_key import verify_agent_api_key
 from app.schemas.call import Call, CallCreate, CallUpdate, CallTranscript, CallEvent, CallCreateFromAgentRequest, FullTranscriptRequest
 from app.supabase.client import get_user_scoped_client, get_admin_scoped_client
 from app.utils.logging import log_audit, audit_logger
 from app.utils.pagination import PaginationParams, PaginatedResponse
 from app.utils.cache import invalidate_calls_cache, invalidate_analytics_cache
+from app.utils.idempotency import (
+    check_idempotency_key,
+    store_idempotency_key,
+)
 import json
 
 logger = logging.getLogger(__name__)
@@ -21,11 +27,27 @@ router = APIRouter(prefix="/calls", tags=["calls"])
 @router.get("", response_model=PaginatedResponse[Call])
 async def list_calls(
     status_filter: str | None = None,
+    phone_search: str | None = None,
+    location_id: str | None = None,
     pagination: PaginationParams = Depends(),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("call:read")),
 ):
-    """List calls for the current organization."""
+    """
+    List calls for the current organization with optional filtering.
+    
+    **Filter Options:**
+    - `status_filter`: Filter by call status (in_progress, completed, failed, missed)
+    - `phone_search`: Search by phone number (matches from_phone or to_phone, case-insensitive substring)
+    
+    **Pagination:**
+    - `page`: Page number (default: 1)
+    - `page_size`: Items per page (default: 20, max: 100)
+    
+    **Examples:**
+    - `GET /calls?phone_search=555-1234` — find calls with this phone number
+    - `GET /calls?status_filter=completed&phone_search=+1254` — completed calls matching phone
+    """
     if not user.organization_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -33,7 +55,8 @@ async def list_calls(
         )
 
     async with get_user_scoped_client(user.access_token) as client:
-        filters = {"organization_id": user.organization_id}
+        location_filters = await build_location_filters(user, client, location_id)
+        filters = {"organization_id": user.organization_id, **location_filters}
         if status_filter:
             filters["status"] = status_filter
 
@@ -41,16 +64,28 @@ async def list_calls(
             "calls",
             filters=filters,
             order="started_at.desc",
-            limit=pagination.limit,
-            offset=pagination.offset,
         )
-
-        # Get total count
-        all_calls = await client.select("calls", filters=filters)
-        total = len(all_calls)
+        
+        # Apply phone search filter in Python (substring match on from_phone or to_phone)
+        # Use `or ""` to handle None values (not just missing keys)
+        if phone_search:
+            search_lower = phone_search.lower()
+            calls = [
+                c for c in calls
+                if search_lower in (c.get("from_phone") or "").lower()
+                or search_lower in (c.get("to_phone") or "").lower()
+            ]
+        
+        # Get total count after filtering
+        total = len(calls)
+        
+        # Apply pagination manually after filtering
+        start_idx = pagination.offset
+        end_idx = start_idx + pagination.limit
+        paginated_calls = calls[start_idx:end_idx]
 
     return PaginatedResponse.create(
-        [Call(**call) for call in calls], total, pagination.page, pagination.page_size
+        [Call(**call) for call in paginated_calls], total, pagination.page, pagination.page_size
     )
 
 
@@ -78,21 +113,51 @@ async def get_call(
             status_code=status.HTTP_404_NOT_FOUND, detail="Call not found"
         )
 
+    async with get_user_scoped_client(user.access_token) as client:
+        call_location_id = calls[0].get("location_id")
+        if call_location_id:
+            await ensure_location_access(user, client, str(call_location_id))
+
     return Call(**calls[0])
 
 
-@router.post("/create-from-agent", status_code=status.HTTP_201_CREATED, dependencies=[Depends(verify_agent_api_key)])
-async def create_call_from_agent(data: CallCreateFromAgentRequest):
+@router.post("/agent", status_code=status.HTTP_201_CREATED, dependencies=[Depends(verify_agent_api_key)])
+async def create_call_from_agent(
+    data: CallCreateFromAgentRequest,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    x_call_id: Optional[str] = Header(None, alias="X-Call-ID"),
+):
     """
-    Endpoint called by LiveKit agent when room metadata is updated.
+    Create a call record from the LiveKit agent.
     
-    This creates the initial call record with all available information.
+    This endpoint is called when room metadata is updated by the agent.
     Phone numbers are extracted from the room name pattern.
     
-    Authentication: Requires X-API-Key header with valid agent API key.
-    Set AGENT_API_KEY in environment variables.
+    **Authentication:** Requires X-API-Key header with valid agent API key.
+    
+    **Headers:**
+    - `X-API-Key`: Required. Agent API key.
+    - `Idempotency-Key`: Optional. Prevents duplicate call creation.
+    - `X-Call-ID`: Optional. For tracing/logging purposes.
+    
+    **Idempotency:**
+    - If `Idempotency-Key` header is provided, checks cache first.
+    - If key exists, returns the cached response (no duplicate created).
+    - If not provided, uses room_name for built-in idempotency.
+    
+    **Response:**
+    - `status`: "success" for new calls, "exists" for duplicates
+    - `call_id`: UUID of the call record
+    - `room_name`: LiveKit room name
     """
     room_name = data.room_name
+    
+    # Check idempotency key first (if provided)
+    if idempotency_key:
+        exists, cached_response = await check_idempotency_key(idempotency_key, namespace="calls")
+        if exists and cached_response:
+            logger.info(f"Idempotency hit for call creation: {idempotency_key}")
+            return cached_response
     
     # Extract phone numbers from room name pattern: CALL_<from_phone>_<random>
     # Pattern: CALL_+12544474042_rzoL3FaXMdUw
@@ -123,7 +188,7 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
                 detail=f"Agent '{data.agent_id}' not found for organization"
             )
         
-        # Check if call already exists (idempotency)
+        # Check if call already exists (built-in idempotency by room_name)
         existing_calls = await client.select(
             "calls",
             filters={"livekit_room_name": room_name},
@@ -132,6 +197,8 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
         
         if existing_calls:
             call_id = existing_calls[0]["call_id"]
+            response = {"status": "exists", "call_id": str(call_id), "room_name": room_name}
+            
             audit_logger.info(
                 json.dumps({
                     "timestamp": datetime.utcnow().isoformat(),
@@ -140,9 +207,15 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
                     "room_name": room_name,
                     "agent_id": data.agent_id,
                     "to_phone": to_phone,
+                    "x_call_id": x_call_id,
                 })
             )
-            return {"status": "exists", "call_id": str(call_id), "room_name": room_name}
+            
+            # Store in idempotency cache if key was provided
+            if idempotency_key:
+                await store_idempotency_key(idempotency_key, response, namespace="calls")
+            
+            return response
         
         # Parse call_started_at
         try:
@@ -156,6 +229,19 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
             print(f"⚠️  Failed to parse call_started_at '{data.call_started_at}', using current time: {e}")
             started_at = datetime.utcnow()
         
+        agent_location_id = agents[0].get("location_id") if agents else None
+        if data.location_id and agent_location_id and str(agent_location_id) != str(data.location_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="location_id does not match agent's assigned location",
+            )
+        location_id = data.location_id or (str(agent_location_id) if agent_location_id else None)
+        if not location_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="location_id is required for call creation",
+            )
+
         # Create call record
         call_data = {
             "organization_id": data.organization_id,
@@ -165,6 +251,7 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
             "to_phone": to_phone,
             "status": "in_progress",
             "started_at": started_at.isoformat(),
+            "location_id": location_id,
         }
         
         # Add optional fields if provided
@@ -192,6 +279,8 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
                     "room_name": room_name,
                     "agent_id": data.agent_id,
                     "source": "agent_metadata_update",
+                    "x_call_id": x_call_id,
+                    "location_id": location_id,
                 },
             },
         )
@@ -206,6 +295,8 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
                 "agent_id": data.agent_id,
                 "from_phone": from_phone,
                 "to_phone": to_phone,
+                "location_id": location_id,
+                "x_call_id": x_call_id,
             })
         )
         
@@ -215,29 +306,52 @@ async def create_call_from_agent(data: CallCreateFromAgentRequest):
         
         print(f"✅ Created call record from agent: call_id={call_id}, room={room_name}, agent={data.agent_id}")
         
-        return {
+        response = {
             "status": "success",
             "call_id": str(call_id),
             "room_name": room_name,
         }
+        
+        # Store in idempotency cache if key was provided
+        if idempotency_key:
+            await store_idempotency_key(idempotency_key, response, namespace="calls")
+        
+        return response
 
 
-@router.post("/transcript/rough", status_code=status.HTTP_201_CREATED, dependencies=[Depends(verify_agent_api_key)])
-async def save_rough_transcript(data: FullTranscriptRequest):
+@router.post("/agent/transcript/rough", status_code=status.HTTP_201_CREATED, dependencies=[Depends(verify_agent_api_key)])
+async def save_rough_transcript(
+    data: FullTranscriptRequest,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    x_call_id: Optional[str] = Header(None, alias="X-Call-ID"),
+):
     """
-    Endpoint called by LiveKit agent to save full rough transcript.
+    Save rough transcript from the LiveKit agent.
     
     This endpoint saves the complete conversation transcript as a "rough" transcript
     captured during the call. Rough transcripts are real-time transcripts captured
     during the call. Final transcripts are processed separately via Deepgram batch
     transcription after the call ends.
     
-    The transcript is stored in the call_transcripts table with transcript_type="rough"
-    and provider="livekit-realtime", and linked to the call record via rough_transcript_id.
+    **Authentication:** Requires X-API-Key header with valid agent API key.
     
-    Authentication: Requires X-API-Key header with valid agent API key.
+    **Headers:**
+    - `X-API-Key`: Required. Agent API key.
+    - `Idempotency-Key`: Optional. Prevents duplicate transcript saves.
+    - `X-Call-ID`: Optional. For tracing/logging purposes.
+    
+    **Idempotency:**
+    - If `Idempotency-Key` is provided, returns cached response for duplicates.
+    - Built-in idempotency: updates existing transcript if one already exists.
     """
     room_name = data.room_name
+    
+    # Check idempotency key first (if provided)
+    if idempotency_key:
+        exists, cached_response = await check_idempotency_key(idempotency_key, namespace="transcripts")
+        if exists and cached_response:
+            logger.info(f"Idempotency hit for transcript save: {idempotency_key}")
+            return cached_response
     
     async with get_admin_scoped_client() as client:
         # Find the call by room_name
@@ -381,12 +495,18 @@ async def save_rough_transcript(data: FullTranscriptRequest):
         
         print(f"✅ Saved rough transcript: transcript_id={transcript_id}, call_id={call_id}, turns={data.total_turns}")
         
-        return {
+        response = {
             "status": "success",
             "transcript_id": str(transcript_id),
             "call_id": call_id,
             "total_turns": data.total_turns,
         }
+        
+        # Store in idempotency cache if key was provided
+        if idempotency_key:
+            await store_idempotency_key(idempotency_key, response, namespace="transcripts")
+        
+        return response
 
 
 @router.post("", response_model=Call, status_code=status.HTTP_201_CREATED)

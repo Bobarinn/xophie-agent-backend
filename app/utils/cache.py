@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 CACHE_TTL = {
     "default": 60,           # 1 minute default
     "organization": 600,     # 10 minutes - rarely changes
+    "locations": 600,        # 10 minutes
+    "user_location_access": 300,
     "agents": 300,           # 5 minutes
     "providers": 300,        # 5 minutes
     "patients": 120,         # 2 minutes - may change more frequently
@@ -159,11 +161,17 @@ def cache_key(*args, **kwargs) -> str:
     return "|".join(key_parts)
 
 
-def entity_cache_key(entity_type: str, org_id: str, entity_id: Optional[str] = None, suffix: str = "") -> str:
+def entity_cache_key(
+    entity_type: str,
+    org_id: str,
+    entity_id: Optional[str] = None,
+    suffix: str = "",
+    location_id: Optional[str] = None,
+) -> str:
     """
     Generate standardized cache key for an entity.
     
-    Format: {entity_type}:{org_id}:{entity_id}:{suffix}
+    Format: {entity_type}:{org_id}:{location_id}:{entity_id}:{suffix}
     
     Examples:
         - "agents:org123:list" - list of agents for org
@@ -171,6 +179,8 @@ def entity_cache_key(entity_type: str, org_id: str, entity_id: Optional[str] = N
         - "appointments:org123:list:2024-01-15" - appointments for date
     """
     parts = [entity_type, org_id]
+    if location_id:
+        parts.append(f"loc:{location_id}")
     if entity_id:
         parts.append(entity_id)
     if suffix:

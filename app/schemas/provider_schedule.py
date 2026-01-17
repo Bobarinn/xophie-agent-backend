@@ -22,6 +22,7 @@ class AvailableSlotsRequest(BaseModel):
     The endpoint returns the earliest available slots matching the criteria.
     """
     organization_id: UUID = Field(..., description="Organization ID (required)")
+    location_id: UUID = Field(..., description="Location ID (required)")
     
     # Service filter (REQUIRED for duration-aware slot calculation)
     service_type: str = Field(

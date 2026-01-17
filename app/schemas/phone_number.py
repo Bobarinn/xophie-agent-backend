@@ -49,6 +49,7 @@ class PhoneNumberPurchaseRequest(BaseModel):
     phone_number: str  # E.164 format: +1234567890
     agent_id: Optional[str] = None  # Optional: link to specific agent
     country_code: str = "US"
+    location_id: Optional[UUID] = None  # Location to associate the number with
     
     @field_validator('phone_number')
     @classmethod
@@ -64,6 +65,7 @@ class PhoneNumberResponse(BaseModel):
     phone_number_id: UUID
     organization_id: UUID
     agent_id: Optional[str]
+    location_id: UUID
     phone_number: str
     twilio_phone_number_sid: str
     twilio_trunk_sid: Optional[str]

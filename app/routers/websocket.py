@@ -36,6 +36,7 @@ async def websocket_updates(websocket: WebSocket):
     try:
         # Get token from query parameters
         token = websocket.query_params.get("token")
+        location_id = websocket.query_params.get("location_id")
         
         if not token:
             # Try to get from headers (some clients send it this way)
@@ -60,14 +61,16 @@ async def websocket_updates(websocket: WebSocket):
         from app.supabase.client import get_admin_scoped_client
         
         organization_id = None
+        user_role = None
         async with get_admin_scoped_client() as client:
             profiles = await client.select(
                 "profiles",
                 filters={"id": user_id},
-                select="organization_id",
+                select="organization_id,role",
             )
             if profiles and profiles[0].get("organization_id"):
                 organization_id = str(profiles[0]["organization_id"])
+                user_role = profiles[0].get("role")
 
         if not organization_id:
             await websocket.close(
@@ -75,6 +78,21 @@ async def websocket_updates(websocket: WebSocket):
                 reason="User does not belong to an organization"
             )
             return
+
+        # Validate location access if location_id provided
+        if location_id and user_role not in {"owner", "admin"}:
+            async with get_admin_scoped_client() as client:
+                access = await client.select(
+                    "user_location_access",
+                    filters={"user_id": user_id, "location_id": location_id},
+                    limit=1,
+                )
+                if not access:
+                    await websocket.close(
+                        code=status.WS_1008_POLICY_VIOLATION,
+                        reason="Location access denied"
+                    )
+                    return
 
         if rate_limiter.enabled:
             client_ip = websocket.client.host if websocket.client else "unknown"
@@ -103,11 +121,7 @@ async def websocket_updates(websocket: WebSocket):
                     return
 
         # Add to connection manager (connection already accepted above)
-        if organization_id not in manager.connections:
-            manager.connections[organization_id] = set()
-        
-        manager.connections[organization_id].add(websocket)
-        manager.websocket_org[websocket] = organization_id
+        await manager.connect(websocket, organization_id, location_id)
 
         # Send welcome message
         try:
@@ -115,6 +129,7 @@ async def websocket_updates(websocket: WebSocket):
                 "type": "connection",
                 "status": "connected",
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "message": "Connected to real-time updates",
             })
             print(f"✅ WebSocket connected for organization {organization_id}")
@@ -193,6 +208,8 @@ def broadcast_event(
     data: dict,
     entity_type: str | None = None,
     entity_id: str | None = None,
+    location_id: str | None = None,
+    broadcast_scope: str = "organization",
 ):
     """
     Helper function to broadcast events to an organization.
@@ -218,16 +235,40 @@ def broadcast_event(
         if loop.is_running():
             # If loop is already running, schedule as a task
             asyncio.create_task(
-                ws_manager.broadcast_event(organization_id, event_type, data, entity_type, entity_id)
+                ws_manager.broadcast_event(
+                    organization_id,
+                    event_type,
+                    data,
+                    entity_type,
+                    entity_id,
+                    location_id=location_id,
+                    broadcast_scope=broadcast_scope,
+                )
             )
         else:
             # If no loop is running, run it
             loop.run_until_complete(
-                ws_manager.broadcast_event(organization_id, event_type, data, entity_type, entity_id)
+                ws_manager.broadcast_event(
+                    organization_id,
+                    event_type,
+                    data,
+                    entity_type,
+                    entity_id,
+                    location_id=location_id,
+                    broadcast_scope=broadcast_scope,
+                )
             )
     except RuntimeError:
         # No event loop, create one
         asyncio.run(
-            ws_manager.broadcast_event(organization_id, event_type, data, entity_type, entity_id)
+            ws_manager.broadcast_event(
+                organization_id,
+                event_type,
+                data,
+                entity_type,
+                entity_id,
+                location_id=location_id,
+                broadcast_scope=broadcast_scope,
+            )
         )
 

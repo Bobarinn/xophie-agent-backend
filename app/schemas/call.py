@@ -45,6 +45,9 @@ class CallBase(BaseModel):
         max_length=FieldLimits.SIP_CALL_ID_MAX,
         description="SIP call ID for tracking",
     )
+    location_id: UUID = Field(
+        description="Location ID for this call",
+    )
 
     @field_validator('agent_id', mode='before')
     @classmethod
@@ -140,6 +143,10 @@ class CallCreateFromAgentRequest(BaseModel):
         default=None,
         max_length=FieldLimits.SIP_CALL_ID_MAX,
     )
+    location_id: Optional[str] = Field(
+        default=None,
+        description="Optional location ID (if known)",
+    )
 
     @field_validator('agent_id', 'organization_id', mode='before')
     @classmethod
@@ -199,6 +206,10 @@ class CallUpdate(BaseModel):
     notes: Optional[Dict[str, Any]] = Field(
         default=None,
     )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this call",
+    )
 
     @field_validator('status', mode='before')
     @classmethod
@@ -239,6 +250,7 @@ class Call(CallBase):
     audio_recording_url: Optional[str] = None
     summary: Optional[str] = None
     notes: Optional[Dict[str, Any]] = None
+    location_id: UUID
     created_at: datetime
 
 

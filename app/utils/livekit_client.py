@@ -75,6 +75,7 @@ async def create_dispatch_rule(
     agent_id: str,
     phone_number: str,
     trunk_ids: Optional[List[str]] = None,
+    location_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Create a dispatch rule in LiveKit that routes calls to rooms with metadata and room config.
@@ -116,6 +117,7 @@ async def create_dispatch_rule(
             "agent_id": agent_id,
             "organization_id": organization_id,
             "phone_number": phone_number,
+            "location_id": location_id,
         })
         
         # Create room config with agents array
@@ -146,12 +148,14 @@ async def create_dispatch_rule(
                 "organization_id": organization_id,
                 "agent_id": agent_id,
                 "phone_number": phone_number,
+                "location_id": location_id,
             },
             # Metadata can also be used for room metadata (JSON string)
             metadata=json.dumps({
                 "organization_id": organization_id,
                 "agent_id": agent_id,
                 "phone_number": phone_number,
+                "location_id": location_id,
             }),
         )
         

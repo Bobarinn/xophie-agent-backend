@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from uuid import UUID
 from typing import Optional
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
+from app.auth.location_access import build_location_filters, ensure_location_access
 from app.schemas.phone_number import (
     PhoneNumberPurchaseRequest,
     PhoneNumberResponse,
@@ -157,8 +158,8 @@ async def purchase_and_configure_phone_number(
     Your LiveKit agent can read these attributes from the room metadata to identify
     which organization and agent configuration to use.
     
-    IMPORTANT: Each organization can only have ONE active phone number at a time.
-    To purchase a new number, you must first release the existing active number.
+    IMPORTANT: Each location can only have ONE active phone number at a time.
+    To purchase a new number for a location, you must first release the existing active number.
     """
     if not user.organization_id:
         raise HTTPException(
@@ -166,13 +167,19 @@ async def purchase_and_configure_phone_number(
             detail="User does not belong to an organization",
         )
     
-    # Check if organization already has an active phone number
-    # Only one active phone number per organization is allowed
+    if not data.location_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="location_id is required to purchase a phone number",
+        )
+
+    # Check if location already has an active phone number
     async with get_admin_scoped_client() as client:
         existing_phones = await client.select(
             "phone_numbers",
             filters={
                 "organization_id": str(user.organization_id),
+                "location_id": str(data.location_id),
                 "status": "active",
             },
             limit=1,
@@ -181,18 +188,18 @@ async def purchase_and_configure_phone_number(
         if existing_phones:
             existing_phone = existing_phones[0]
             logger.warning(
-                f"Purchase blocked: Organization {user.organization_id} already has active phone number: {existing_phone.get('phone_number')}"
+                f"Purchase blocked: Location {data.location_id} already has active phone number: {existing_phone.get('phone_number')}"
             )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Organization already has an active phone number: {existing_phone.get('phone_number')}. "
-                    "Only one active phone number per organization is allowed. "
+                    f"Location already has an active phone number: {existing_phone.get('phone_number')}. "
+                    "Only one active phone number per location is allowed. "
                     "Please release the existing phone number before purchasing a new one."
                 ),
             )
         
-        logger.info(f"Validation passed: Organization {user.organization_id} has no active phone numbers. Proceeding with purchase.")
+        logger.info(f"Validation passed: Location {data.location_id} has no active phone numbers. Proceeding with purchase.")
     
     if not settings.twilio_account_sid or not settings.twilio_auth_token:
         missing = []
@@ -231,6 +238,10 @@ async def purchase_and_configure_phone_number(
             detail="LIVEKIT_SIP_DOMAIN must be configured. This should be your LiveKit SIP domain without the 'sip:' prefix (e.g., 'your-project.sip.livekit.cloud'). You can find this in your LiveKit Cloud project settings.",
         )
     
+    # Validate location access
+    async with get_user_scoped_client(user.access_token) as client:
+        await ensure_location_access(user, client, str(data.location_id))
+
     # Get or validate agent_id
     agent_id = data.agent_id
     if agent_id:
@@ -302,6 +313,7 @@ async def purchase_and_configure_phone_number(
                 agent_id=agent_id,
                 phone_number=data.phone_number,
                 trunk_ids=[livekit_trunk_id],  # Match only this trunk
+                location_id=str(data.location_id),
             )
             dispatch_rule_id = dispatch_rule["sip_dispatch_rule_id"]
             
@@ -311,6 +323,7 @@ async def purchase_and_configure_phone_number(
                 "phone_numbers",
                 {
                     "organization_id": str(user.organization_id),
+                    "location_id": str(data.location_id),
                     "agent_id": agent_id,
                     "phone_number": data.phone_number,
                     "twilio_phone_number_sid": twilio_phone_sid,
@@ -385,6 +398,7 @@ async def purchase_and_configure_phone_number(
 
 @router.get("", response_model=list[PhoneNumberResponse])
 async def list_phone_numbers(
+    location_id: Optional[UUID] = None,
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("phone_number:read")),
 ):
@@ -400,7 +414,12 @@ async def list_phone_numbers(
         )
     
     org_id = str(user.organization_id)
-    cache_key = entity_cache_key("phone_numbers", org_id, suffix="list")
+    cache_key = entity_cache_key(
+        "phone_numbers",
+        org_id,
+        suffix="list",
+        location_id=str(location_id) if location_id else None,
+    )
     
     # Try cache first
     cached_data = await _cache.get(cache_key)
@@ -409,9 +428,15 @@ async def list_phone_numbers(
         return cached_data
     
     async with get_user_scoped_client(user.access_token) as client:
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters = {"organization_id": org_id, **location_filters}
         phone_numbers = await client.select(
             "phone_numbers",
-            filters={"organization_id": org_id},
+            filters=filters,
             order="purchased_at.desc",
         )
     
@@ -443,6 +468,7 @@ async def get_phone_number(
                 "phone_number_id": str(phone_number_id),
                 "organization_id": str(user.organization_id),
             },
+            limit=1,
         )
     
     if not phone_numbers:
@@ -450,7 +476,12 @@ async def get_phone_number(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Phone number not found",
         )
-    
+
+    async with get_user_scoped_client(user.access_token) as client:
+        location_value = phone_numbers[0].get("location_id")
+        if location_value:
+            await ensure_location_access(user, client, str(location_value))
+
     return PhoneNumberResponse(**phone_numbers[0])
 
 

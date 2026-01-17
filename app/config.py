@@ -35,9 +35,16 @@ class Settings(BaseSettings):
     aws_region: str = "us-east-1"  # AWS_REGION - default region
     aws_s3_bucket: str | None = None  # AWS_S3_BUCKET - bucket name for all S3 operations
 
-    # Twilio Configuration
+    # Twilio Configuration (account-level credentials)
     twilio_account_sid: str | None = None
     twilio_auth_token: str | None = None
+    
+    # Frontend URL (for confirmation links in SMS/email)
+    frontend_url: str = "http://localhost:3000"
+    
+    # Auto-send notifications after appointment creation
+    auto_send_appointment_sms: bool = True
+    auto_send_appointment_email: bool = True
 
     # LiveKit Configuration (for SIP trunking)
     livekit_url: str | None = None  # e.g., "https://your-project.livekit.cloud" or "wss://your-project.livekit.cloud"

@@ -5,6 +5,7 @@ from uuid import UUID
 from datetime import date, timedelta, time as time_type, datetime
 from typing import List, Optional, Dict
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
+from app.auth.location_access import build_location_filters, ensure_location_access
 from app.auth.api_key import verify_agent_api_key
 from app.schemas.provider import Provider, ProviderCreate, ProviderUpdate, ProviderServiceType
 from app.schemas.provider_schedule import (
@@ -37,11 +38,18 @@ router = APIRouter(prefix="/providers", tags=["providers"])
 # HELPER FUNCTIONS FOR SERVICE TYPES
 # =============================================================================
 
-async def _fetch_service_types_map(client, org_id: str) -> Dict[str, dict]:
-    """Fetch all service types for an organization and return as a map."""
+async def _fetch_service_types_map(
+    client,
+    org_id: str,
+    location_id: Optional[str] = None,
+) -> Dict[str, dict]:
+    """Fetch all service types for an organization (optionally scoped by location) and return as a map."""
+    filters = {"organization_id": org_id, "is_active": True}
+    if location_id:
+        filters["location_id"] = location_id
     service_types = await client.select(
         "service_types",
-        filters={"organization_id": org_id, "is_active": True},
+        filters=filters,
     )
     return {str(st["service_type_id"]): st for st in service_types}
 
@@ -114,8 +122,62 @@ async def _validate_service_type_ids(
 
 
 # =============================================================================
-# AGENT ENDPOINT - For LiveKit agent to query available slots
+# AGENT ENDPOINTS
 # =============================================================================
+
+@router.get(
+    "/agent",
+    response_model=list[Provider],
+    dependencies=[Depends(verify_agent_api_key)],
+    tags=["agent"],
+)
+async def list_providers_for_agent(
+    organization_id: UUID = Query(..., description="Organization ID"),
+    location_id: UUID = Query(..., description="Location ID"),
+    service_type_id: Optional[UUID] = Query(None, description="Filter by service type ID"),
+):
+    """
+    List providers for the AI agent.
+    
+    **Authentication:** Requires X-API-Key header with valid agent API key.
+    
+    **Query Parameters:**
+    - `organization_id`: Required. The organization to list providers for.
+    - `service_type_id`: Optional. Filter to providers offering this service type.
+    
+    **Response:**
+    Returns list of providers with their service types, working hours, etc.
+    This endpoint shares the same enrichment logic as the user endpoint.
+    """
+    org_id = str(organization_id)
+    location_id_str = str(location_id)
+    
+    async with get_admin_scoped_client() as client:
+        providers = await client.select(
+            "providers",
+            filters={"organization_id": org_id, "location_id": location_id_str},
+            order="name.asc",
+        )
+        
+        # Apply service_type_id filter if provided
+        if service_type_id:
+            service_type_id_str = str(service_type_id)
+            providers = [
+                p for p in providers
+                if service_type_id_str in [str(st_id) for st_id in (p.get("service_type_ids") or [])]
+            ]
+        
+        # Fetch service types for enrichment
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id_str)
+    
+    # Enrich providers with service type details
+    result = [
+        await _enrich_provider_with_service_types(provider, service_types_map)
+        for provider in providers
+    ]
+    
+    return result
+
 
 @router.post(
     "/agent/available-slots",
@@ -152,6 +214,7 @@ async def get_available_slots_for_agent(request: AvailableSlotsRequest):
     - any: All times (default)
     """
     org_id = str(request.organization_id)
+    location_id = str(request.location_id)
     
     async with get_admin_scoped_client() as client:
         # =================================================================
@@ -161,7 +224,7 @@ async def get_available_slots_for_agent(request: AvailableSlotsRequest):
         
         service_types_result = await client.select(
             "service_types",
-            filters={"organization_id": org_id, "is_active": True},
+            filters={"organization_id": org_id, "location_id": location_id, "is_active": True},
         )
         
         # Find matching service type (case-insensitive partial match)
@@ -229,7 +292,7 @@ async def get_available_slots_for_agent(request: AvailableSlotsRequest):
         # =================================================================
         # STEP 5: Get providers offering this service
         # =================================================================
-        provider_filters = {"organization_id": org_id}
+        provider_filters = {"organization_id": org_id, "location_id": location_id}
         if request.provider_id:
             provider_filters["provider_id"] = str(request.provider_id)
         
@@ -263,7 +326,7 @@ async def get_available_slots_for_agent(request: AvailableSlotsRequest):
         # =================================================================
         existing_appointments = await client.select(
             "appointments",
-            filters={"organization_id": org_id},
+            filters={"organization_id": org_id, "location_id": location_id},
             order="appointment_date.asc,appointment_time.asc",
         )
         
@@ -320,6 +383,7 @@ async def get_available_slots_for_agent(request: AvailableSlotsRequest):
                 filters={
                     "provider_id": pid,
                     "organization_id": org_id,
+                    "location_id": location_id,
                     "is_blocked": True,
                 },
             )
@@ -730,6 +794,7 @@ def _build_filters_applied(request: AvailableSlotsRequest) -> dict:
     """Build a dict of filters that were applied for the response."""
     filters = {}
     
+    filters["location_id"] = str(request.location_id)
     if request.provider_id:
         filters["provider_id"] = str(request.provider_id)
     if request.service_type:
@@ -757,14 +822,23 @@ def _build_filters_applied(request: AvailableSlotsRequest) -> dict:
 
 @router.get("", response_model=list[Provider])
 async def list_providers(
+    search: Optional[str] = Query(None, description="Search by provider name (case-insensitive)"),
+    service_type_id: Optional[UUID] = Query(None, description="Filter by service type ID"),
+    location_id: Optional[UUID] = Query(None, description="Filter by location ID"),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("provider:read")),
 ):
     """
-    List providers for the current organization.
+    List providers for the current organization with optional search and filters.
+    
+    **Search & Filter Options:**
+    - `search`: Search by provider name (case-insensitive substring match)
+    - `service_type_id`: Filter providers who offer a specific service type
     
     Response includes expanded service_types with name, duration, and color.
-    Response is cached for 5 minutes. Cache is invalidated on create/update/delete.
+    
+    **Caching:** Results are cached for 5 minutes (non-filtered queries only).
+    Cache is invalidated on create/update/delete.
     """
     if not user.organization_id:
         raise HTTPException(
@@ -773,20 +847,56 @@ async def list_providers(
         )
 
     org_id = str(user.organization_id)
-    cache_key = entity_cache_key("providers", org_id, suffix="list")
     
-    # Try cache first
-    cached_data = await _cache.get(cache_key)
-    if cached_data is not None:
-        logger.debug(f"Cache hit: providers list for org {org_id}")
-        return cached_data
+    # Build cache key based on filters
+    cache_suffix = "list"
+    if search:
+        cache_suffix += f":q{search.lower()}"
+    if service_type_id:
+        cache_suffix += f":st{service_type_id}"
+    cache_key = entity_cache_key(
+        "providers",
+        org_id,
+        suffix=cache_suffix,
+        location_id=str(location_id) if location_id else None,
+    )
+    
+    # Try cache first (only for non-filtered queries)
+    if not search and not service_type_id:
+        cached_data = await _cache.get(cache_key)
+        if cached_data is not None:
+            logger.debug(f"Cache hit: providers list for org {org_id}")
+            return cached_data
 
     async with get_user_scoped_client(user.access_token) as client:
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters = {"organization_id": user.organization_id, **location_filters}
         providers = await client.select(
             "providers",
-            filters={"organization_id": user.organization_id},
+            filters=filters,
             order="created_at.desc",
         )
+        
+        # Apply search filter (by name)
+        # Use `or ""` to handle None values (not just missing keys)
+        if search:
+            search_lower = search.lower()
+            providers = [
+                p for p in providers
+                if search_lower in (p.get("name") or "").lower()
+            ]
+        
+        # Apply service_type_id filter
+        if service_type_id:
+            service_type_id_str = str(service_type_id)
+            providers = [
+                p for p in providers
+                if service_type_id_str in [str(st_id) for st_id in (p.get("service_type_ids") or [])]
+            ]
         
         # Fetch service types for enrichment
         service_types_map = await _fetch_service_types_map(client, org_id)
@@ -797,8 +907,9 @@ async def list_providers(
         for provider in providers
     ]
     
-    # Cache the result
-    await _cache.set(cache_key, result, CACHE_TTL["providers"])
+    # Cache the result (only for non-filtered queries)
+    if not search and not service_type_id:
+        await _cache.set(cache_key, result, CACHE_TTL["providers"])
     
     return result
 
@@ -823,6 +934,7 @@ async def create_provider(
     org_id = str(user.organization_id)
 
     async with get_user_scoped_client(user.access_token) as client:
+        await ensure_location_access(user, client, str(data.location_id))
         # Validate service_type_ids belong to the organization
         await _validate_service_type_ids(client, org_id, data.service_type_ids)
         
@@ -832,6 +944,7 @@ async def create_provider(
             "name": data.name,
             "service_type_ids": [str(id) for id in data.service_type_ids],
             "working_hours": data.working_hours,
+            "location_id": str(data.location_id),
         }
         
         providers = await client.insert("providers", insert_data)
@@ -864,9 +977,12 @@ async def create_provider(
             "service_type_ids": [str(id) for id in result.service_type_ids],
             "service_types": [st.model_dump() for st in result.service_types],
             "working_hours": result.working_hours,
+            "location_id": str(result.location_id),
         },
         entity_type="provider",
         entity_id=str(provider_id),
+        location_id=str(result.location_id),
+        broadcast_scope="location",
     )
 
     return result
@@ -900,6 +1016,8 @@ async def update_provider(
         )
 
     async with get_user_scoped_client(user.access_token) as client:
+        if "location_id" in update_data and update_data["location_id"]:
+            await ensure_location_access(user, client, str(update_data["location_id"]))
         # Validate service_type_ids if being updated
         if "service_type_ids" in update_data and update_data["service_type_ids"]:
             await _validate_service_type_ids(client, org_id, update_data["service_type_ids"])
@@ -946,9 +1064,12 @@ async def update_provider(
             "service_types": [st.model_dump() for st in result.service_types],
             "working_hours": result.working_hours,
             "changes": list(update_data.keys()),
+            "location_id": str(result.location_id),
         },
         entity_type="provider",
         entity_id=str(provider_id),
+        location_id=str(result.location_id),
+        broadcast_scope="location",
     )
 
     return result

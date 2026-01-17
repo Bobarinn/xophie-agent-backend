@@ -9,10 +9,17 @@ class Permission(str, Enum):
     ORG_READ = "org:read"
     ORG_UPDATE = "org:update"
 
+    # Location permissions
+    LOCATION_READ = "location:read"
+    LOCATION_WRITE = "location:write"
+    LOCATION_DELETE = "location:delete"
+    LOCATION_ASSIGN = "location:assign"
+
     # User permissions
     USER_INVITE = "user:invite"
     USER_ROLE_UPDATE = "user:role:update"
     USER_LIST = "user:list"
+    USER_LOCATION_ASSIGN = "user:location:assign"
 
     # Agent permissions
     AGENT_READ = "agent:read"
@@ -51,6 +58,10 @@ class Permission(str, Enum):
     SERVICE_TYPE_READ = "service_type:read"
     SERVICE_TYPE_WRITE = "service_type:write"
     SERVICE_TYPE_DELETE = "service_type:delete"
+
+    # Analytics permissions
+    ANALYTICS_READ = "analytics:read"
+    ANALYTICS_ORG_WIDE = "analytics:org_wide"
 
 
 # All permissions list (useful for owner role)

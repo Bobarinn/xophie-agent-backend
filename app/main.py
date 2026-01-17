@@ -8,6 +8,7 @@ from app.routers import (
     auth,
     organization,
     users,
+    locations,
     agents,
     providers,
     patients,
@@ -20,6 +21,7 @@ from app.routers import (
     phone_numbers,
     voices,
     service_types,
+    sms,
 )
 
 # Create FastAPI app
@@ -51,6 +53,7 @@ app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(organization.router)
 app.include_router(users.router)
+app.include_router(locations.router)
 app.include_router(agents.router)
 app.include_router(providers.router)
 app.include_router(patients.router)
@@ -63,6 +66,7 @@ app.include_router(webhooks.router)
 app.include_router(phone_numbers.router)
 app.include_router(voices.router)
 app.include_router(service_types.router)
+app.include_router(sms.router)
 
 
 @app.get("/")

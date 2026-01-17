@@ -23,6 +23,10 @@ class PatientBase(BaseModel):
     - date_of_birth: valid date (required)
     - phone: 10-20 digits (optional, flexible format)
     - email: valid email, max 254 characters (optional)
+    - address: max 500 characters (optional)
+    - insurance_provider: max 100 characters (optional)
+    - insurance_id: max 100 characters (optional)
+    - notes: max 2000 characters (optional) - medical notes & preferences
     """
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -48,6 +52,33 @@ class PatientBase(BaseModel):
         max_length=FieldLimits.EMAIL_MAX,
         description="Patient's email address",
         examples=["patient@example.com"],
+    )
+    address: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Patient's address",
+        examples=["123 Main St, City, State 12345"],
+    )
+    insurance_provider: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Insurance provider name",
+        examples=["Delta Dental", "Cigna", "Aetna"],
+    )
+    insurance_id: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Insurance ID/policy number",
+        examples=["DD123456789"],
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+        description="Medical notes & preferences",
+        examples=["Allergic to penicillin. Prefers morning appointments."],
+    )
+    location_id: UUID = Field(
+        description="Location ID for this patient",
     )
 
     @field_validator('full_name', mode='before')
@@ -103,6 +134,15 @@ class PatientBase(BaseModel):
             return None
         return validate_email(v)
 
+    @field_validator('address', 'insurance_provider', 'insurance_id', 'notes', mode='before')
+    @classmethod
+    def validate_optional_text_fields(cls, v: Optional[str]) -> Optional[str]:
+        """Sanitize optional text fields."""
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        v = sanitize_string(v)
+        return validate_no_html(v, "Field") if v else None
+
 
 class PatientCreate(PatientBase):
     """Schema for creating a patient. Inherits all validation from PatientBase."""
@@ -133,6 +173,26 @@ class PatientUpdate(BaseModel):
     email: Optional[str] = Field(
         default=None,
         max_length=FieldLimits.EMAIL_MAX,
+    )
+    address: Optional[str] = Field(
+        default=None,
+        max_length=500,
+    )
+    insurance_provider: Optional[str] = Field(
+        default=None,
+        max_length=100,
+    )
+    insurance_id: Optional[str] = Field(
+        default=None,
+        max_length=100,
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+    )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this patient",
     )
 
     @field_validator('full_name', mode='before')
@@ -179,6 +239,15 @@ class PatientUpdate(BaseModel):
             return None
         return validate_email(v)
 
+    @field_validator('address', 'insurance_provider', 'insurance_id', 'notes', mode='before')
+    @classmethod
+    def validate_optional_text_fields(cls, v: Optional[str]) -> Optional[str]:
+        """Sanitize optional text fields."""
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        v = sanitize_string(v)
+        return validate_no_html(v, "Field") if v else None
+
 
 class Patient(BaseModel):
     """
@@ -195,4 +264,10 @@ class Patient(BaseModel):
     date_of_birth: date
     phone: Optional[str] = None
     email: Optional[str] = None
+    address: Optional[str] = None
+    insurance_provider: Optional[str] = None
+    insurance_id: Optional[str] = None
+    notes: Optional[str] = None
+    location_id: UUID
     created_at: datetime
+    updated_at: Optional[datetime] = None

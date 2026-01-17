@@ -449,42 +449,67 @@ Get provider's schedule for a date range, including appointments and available s
 ### Analytics
 
 #### GET /analytics/dashboard
-Get dashboard metrics and activity feed.
+Get dashboard metrics and latest appointments.
 
 **Query Parameters:**
-- `filter_date` (optional): Filter activity feed by date (YYYY-MM-DD format). Metrics are always calculated for today.
+- `period` (optional, default: `"today"`): Time period for metrics. Options: `today`, `yesterday`, `this_month`, `last_month`, `last_3_months`, `last_6_months`, `last_12_months`
+
+**Sample cURL:**
+```bash
+curl -X GET "https://your-api.com/analytics/dashboard?period=this_month" \
+  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+```
 
 **Response:**
 ```json
 {
   "metrics": {
-    "calls_today": 0,
-    "appointments_booked": 8,
-    "missed_calls": 0,
-    "ai_success_rate": 100.0
+    "number_of_calls": {
+      "value": 15,
+      "percent_change": 25.0
+    },
+    "number_of_appointments": {
+      "value": 8,
+      "percent_change": -12.5
+    },
+    "average_call_duration": {
+      "value": 145.32,
+      "percent_change": 5.2
+    }
   },
-  "activity_feed": [
+  "latest_appointments": [
     {
-      "id": "uuid",
-      "type": "appointment_booked",
-      "message": "Appointment booked: Jane Doe with Dr. Smith",
-      "timestamp": "2024-01-01T10:00:00Z",
-      "metadata": {
-        "appointment_id": "uuid",
-        "patient_name": "Jane Doe",
-        "appointment_date": "2024-01-05",
-        "appointment_time": "10:00:00",
-        "provider_name": "Dr. Smith"
-      }
+      "appointment_id": "550e8400-e29b-41d4-a716-446655440000",
+      "patient_name": "Jane Doe",
+      "provider_name": "Dr. Smith",
+      "appointment_date": "2024-01-15",
+      "appointment_time": "10:00:00",
+      "status": "scheduled",
+      "created_at": "2024-01-10T14:30:00"
+    },
+    {
+      "appointment_id": "550e8400-e29b-41d4-a716-446655440001",
+      "patient_name": "John Smith",
+      "provider_name": "Dr. Johnson",
+      "appointment_date": "2024-01-16",
+      "appointment_time": "14:30:00",
+      "status": "scheduled",
+      "created_at": "2024-01-09T09:15:00"
     }
   ]
 }
 ```
 
-**Note:** 
-- `calls_today` and `missed_calls` are placeholders (0) until call logs are implemented
-- `ai_success_rate` is a placeholder value
-- Activity feed shows appointment bookings and cancellations with patient and provider names
+**Response Fields:**
+- `metrics.number_of_calls`: Call count for the period with percent change from previous period
+- `metrics.number_of_appointments`: Appointments created in the period with percent change
+- `metrics.average_call_duration`: Average call duration in seconds with percent change
+- `latest_appointments`: Up to 5 upcoming active appointments (not cancelled, date >= today)
+
+**Notes:**
+- Percent change is calculated by comparing the current period to the equivalent previous period
+- Positive percent_change indicates increase, negative indicates decrease
+- Response is cached for 5 minutes
 
 **Required Permission:** `appointment:read`
 

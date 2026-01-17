@@ -12,10 +12,14 @@ class ConnectionManager:
     def __init__(self):
         # Map: organization_id -> Set[WebSocket]
         self.connections: Dict[str, Set[WebSocket]] = {}
+        # Map: location_id -> Set[WebSocket]
+        self.location_connections: Dict[str, Set[WebSocket]] = {}
         # Map: WebSocket -> organization_id (for cleanup)
         self.websocket_org: Dict[WebSocket, str] = {}
+        # Map: WebSocket -> location_id (optional)
+        self.websocket_location: Dict[WebSocket, str] = {}
 
-    async def connect(self, websocket: WebSocket, organization_id: str):
+    async def connect(self, websocket: WebSocket, organization_id: str, location_id: str | None = None):
         """
         Add WebSocket connection to organization's connections.
         
@@ -26,16 +30,26 @@ class ConnectionManager:
         
         self.connections[organization_id].add(websocket)
         self.websocket_org[websocket] = organization_id
+        if location_id:
+            if location_id not in self.location_connections:
+                self.location_connections[location_id] = set()
+            self.location_connections[location_id].add(websocket)
+            self.websocket_location[websocket] = location_id
 
     def disconnect(self, websocket: WebSocket):
         """Remove WebSocket connection from organization's connections."""
         organization_id = self.websocket_org.pop(websocket, None)
+        location_id = self.websocket_location.pop(websocket, None)
         if organization_id and organization_id in self.connections:
             self.connections[organization_id].discard(websocket)
             
             # Clean up empty organization sets
             if not self.connections[organization_id]:
                 del self.connections[organization_id]
+        if location_id and location_id in self.location_connections:
+            self.location_connections[location_id].discard(websocket)
+            if not self.location_connections[location_id]:
+                del self.location_connections[location_id]
 
     async def send_personal_message(self, message: dict, websocket: WebSocket):
         """Send a message to a specific WebSocket connection."""
@@ -74,6 +88,8 @@ class ConnectionManager:
         data: dict,
         entity_type: str | None = None,
         entity_id: str | None = None,
+        location_id: str | None = None,
+        broadcast_scope: str = "organization",
     ):
         """
         Broadcast a structured event to an organization.
@@ -85,15 +101,37 @@ class ConnectionManager:
             entity_type: Optional entity type (e.g., 'appointment', 'patient')
             entity_id: Optional entity ID
         """
+        if location_id:
+            data["location_id"] = location_id
+
         message = {
             "type": "event",
             "event": event_type,
             "entity_type": entity_type,
             "entity_id": entity_id,
+            "location_id": location_id,
             "data": data,
             "timestamp": asyncio.get_event_loop().time(),
         }
-        await self.broadcast_to_organization(organization_id, message)
+        if broadcast_scope == "location" and location_id:
+            await self.broadcast_to_location(location_id, message)
+        else:
+            await self.broadcast_to_organization(organization_id, message)
+
+    async def broadcast_to_location(self, location_id: str, message: dict):
+        """Broadcast a message to all connections in a location."""
+        if location_id not in self.location_connections:
+            return
+        connections = list(self.location_connections[location_id])
+        disconnected = []
+        for websocket in connections:
+            try:
+                await websocket.send_json(message)
+            except Exception as e:
+                print(f"Error broadcasting to WebSocket: {e}")
+                disconnected.append(websocket)
+        for websocket in disconnected:
+            self.disconnect(websocket)
 
     def get_connection_count(self, organization_id: str) -> int:
         """Get the number of active connections for an organization."""

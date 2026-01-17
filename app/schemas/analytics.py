@@ -21,6 +21,7 @@ class DashboardMetrics(BaseModel):
 class AppointmentSummary(BaseModel):
     """Summary of an appointment for latest appointments list."""
     appointment_id: UUID
+    location_id: UUID
     patient_name: str
     provider_name: str
     appointment_date: date
@@ -33,4 +34,18 @@ class DashboardResponse(BaseModel):
     """Dashboard analytics response schema."""
     metrics: DashboardMetrics
     latest_appointments: list[AppointmentSummary]  # Latest 5 active appointments
+
+
+class LocationMetrics(BaseModel):
+    """Per-location analytics metrics."""
+    location_id: UUID
+    location_name: str
+    metrics: DashboardMetrics
+
+
+class OrganizationAnalyticsResponse(BaseModel):
+    """Organization-wide analytics response schema."""
+    metrics: DashboardMetrics
+    locations: list[LocationMetrics]
+    period: str
 

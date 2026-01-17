@@ -57,6 +57,9 @@ class AgentBase(BaseModel):
         description="Voice ID for text-to-speech (optional)",
         examples=["alloy", "echo", "onyx"],
     )
+    location_id: UUID = Field(
+        description="Location ID for this agent",
+    )
 
     @field_validator('agent_name', 'office_name', mode='before')
     @classmethod
@@ -163,6 +166,10 @@ class AgentUpdate(BaseModel):
         default=None,
         max_length=FieldLimits.VOICE_ID_MAX,
     )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this agent",
+    )
 
     @field_validator('agent_name', 'office_name', mode='before')
     @classmethod
@@ -243,4 +250,5 @@ class Agent(BaseModel):
     system_prompt: str
     first_message: str
     voice_id: Optional[str] = None
+    location_id: UUID
     created_at: datetime

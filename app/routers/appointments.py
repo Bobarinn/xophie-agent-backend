@@ -1,18 +1,39 @@
 """Appointment routes with caching and real-time updates."""
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Header
 from uuid import UUID
 from datetime import date, time, timedelta
-from typing import Dict, Optional
+from typing import Dict, Optional, Any
+from pydantic import BaseModel, Field
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
-from app.schemas.appointment import Appointment, AppointmentCreate, AppointmentUpdate, AppointmentServiceType
-from app.supabase.client import get_user_scoped_client
-from app.utils.logging import log_audit
+from app.auth.location_access import build_location_filters, ensure_location_access
+from app.auth.api_key import verify_agent_api_key
+from app.utils.idempotency import (
+    check_idempotency_key,
+    store_idempotency_key,
+)
+from app.schemas.appointment import (
+    Appointment,
+    AppointmentCreate,
+    AppointmentUpdate,
+    AppointmentServiceType,
+    AppointmentDetail,
+    AppointmentPatient,
+    AppointmentCallSummary,
+)
+from app.supabase.client import get_user_scoped_client, get_admin_scoped_client
+from app.utils.logging import log_audit, audit_logger
 from app.utils.websocket_manager import manager as ws_manager
+from app.utils.notifications import trigger_appointment_notifications_background
 from app.utils.cache import (
+    _cache,
+    entity_cache_key,
     invalidate_appointments_cache,
     invalidate_analytics_cache,
+    CACHE_TTL,
 )
+import json
+from datetime import datetime as dt
 
 logger = logging.getLogger(__name__)
 
@@ -26,26 +47,41 @@ DEFAULT_APPOINTMENT_DURATION_MINUTES = 30
 # HELPER FUNCTIONS FOR SERVICE TYPES
 # =============================================================================
 
-async def _fetch_service_types_map(client, org_id: str) -> Dict[str, dict]:
-    """Fetch all service types for an organization and return as a map."""
+async def _fetch_service_types_map(
+    client,
+    org_id: str,
+    location_id: Optional[str] = None,
+) -> Dict[str, dict]:
+    """Fetch all service types for an organization (optionally scoped by location) and return as a map."""
+    filters = {"organization_id": org_id}
+    if location_id:
+        filters["location_id"] = location_id
     service_types = await client.select(
         "service_types",
-        filters={"organization_id": org_id},
+        filters=filters,
     )
     return {str(st["service_type_id"]): st for st in service_types}
 
 
-async def _validate_service_type_id(client, org_id: str, service_type_id: UUID) -> dict:
+async def _validate_service_type_id(
+    client,
+    org_id: str,
+    service_type_id: UUID,
+    location_id: Optional[str] = None,
+) -> dict:
     """
     Validate that service_type_id exists and belongs to the organization.
     Returns the service type data if valid.
     """
+    filters = {
+        "service_type_id": str(service_type_id),
+        "organization_id": org_id,
+    }
+    if location_id:
+        filters["location_id"] = location_id
     service_types = await client.select(
         "service_types",
-        filters={
-            "service_type_id": str(service_type_id),
-            "organization_id": org_id,
-        },
+        filters=filters,
         limit=1,
     )
     
@@ -109,16 +145,122 @@ def _get_duration_minutes(service_type_data: Optional[dict]) -> int:
     return DEFAULT_APPOINTMENT_DURATION_MINUTES
 
 
+# =============================================================================
+# AGENT SCHEMAS
+# =============================================================================
+
+class AppointmentCreateFromAgent(BaseModel):
+    """
+    Schema for agent-initiated appointment creation.
+    
+    Includes organization_id since agent requests don't have user context.
+    """
+    organization_id: str = Field(description="Organization UUID")
+    location_id: UUID = Field(description="Location UUID")
+    patient_id: UUID = Field(description="Patient UUID")
+    provider_id: UUID = Field(description="Provider UUID")
+    appointment_date: date = Field(description="Appointment date (YYYY-MM-DD)")
+    appointment_time: time = Field(description="Appointment time (HH:MM:SS)")
+    service_type_id: UUID = Field(description="Service type UUID")
+    agent_id: Optional[str] = Field(default=None, description="Agent ID that booked this")
+    call_id: Optional[UUID] = Field(default=None, description="Call ID to link appointment to call")
+    send_sms: bool = Field(default=True, description="Send SMS confirmation to patient")
+    send_email: bool = Field(default=True, description="Send email confirmation to patient")
+
+
+class AppointmentCreateResponse(BaseModel):
+    """Response for appointment creation with notification status."""
+    appointment: Appointment
+    notifications: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Status of SMS/email notifications",
+    )
+
+
+class AppointmentLookupRequest(BaseModel):
+    """Request for looking up patient appointments."""
+    organization_id: str = Field(description="Organization UUID")
+    location_id: UUID = Field(description="Location UUID")
+    patient_id: Optional[UUID] = Field(default=None, description="Patient ID if known")
+    phone: Optional[str] = Field(default=None, description="Phone to find patient")
+    name: Optional[str] = Field(default=None, description="Name to find patient")
+    include_past: bool = Field(default=False, description="Include past appointments")
+    limit: int = Field(default=10, ge=1, le=50, description="Max appointments to return")
+
+
+class AppointmentLookupItem(BaseModel):
+    """Single appointment in lookup response."""
+    appointment_id: UUID
+    appointment_date: date
+    appointment_time: time
+    service_type: Optional[str] = None
+    provider_name: Optional[str] = None
+    status: str
+
+
+class AppointmentLookupResponse(BaseModel):
+    """Response for appointment lookup."""
+    patient_id: Optional[UUID] = None
+    patient_name: Optional[str] = None
+    appointments: list[AppointmentLookupItem]
+    total_count: int
+
+
+class AppointmentCancelRequest(BaseModel):
+    """Request to cancel an appointment."""
+    organization_id: str = Field(description="Organization UUID")
+    location_id: UUID = Field(description="Location UUID")
+    appointment_id: UUID = Field(description="Appointment to cancel")
+    patient_id: Optional[UUID] = Field(default=None, description="For verification")
+    phone: Optional[str] = Field(default=None, description="For verification")
+    name: Optional[str] = Field(default=None, description="For verification")
+    reason: Optional[str] = Field(default=None, max_length=500, description="Cancellation reason")
+
+
+class AppointmentCancelResponse(BaseModel):
+    """Response for appointment cancellation."""
+    success: bool
+    appointment_id: Optional[UUID] = None
+    cancelled_date: Optional[date] = None
+    cancelled_time: Optional[time] = None
+    service_type: Optional[str] = None
+    message: str
+    error: Optional[str] = None
+
+
 @router.get("", response_model=list[Appointment])
 async def list_appointments(
     appointment_date: date | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    status_filter: str | None = None,
+    provider_id: UUID | None = None,
+    patient_id: UUID | None = None,
+    service_type_id: UUID | None = None,
+    patient_search: str | None = None,
+    location_id: UUID | None = None,
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("appointment:read")),
 ):
     """
-    List appointments for the current organization, optionally filtered by date.
+    List appointments for the current organization with flexible filtering.
     
-    Response includes expanded service_type with name, duration, color, and instructions.
+    **Filter Options:**
+    - `appointment_date`: Exact date filter (YYYY-MM-DD)
+    - `start_date` + `end_date`: Date range filter (inclusive)
+    - `status_filter`: Filter by status (scheduled, confirmed, completed, cancelled, no_show)
+    - `provider_id`: Filter by provider UUID
+    - `patient_id`: Filter by patient UUID
+    - `service_type_id`: Filter by service type UUID
+    - `patient_search`: Search by patient name, email, or phone (case-insensitive)
+    
+    **Notes:**
+    - If `appointment_date` is provided, it takes precedence over date range
+    - `patient_search` searches across patient full_name, email, and phone fields
+    - Response includes expanded service_type with name, duration, color, and instructions
+    
+    **Caching:** Results are cached for 1 minute (non-search queries only).
+    Cache is invalidated on create/update/cancel.
     """
     if not user.organization_id:
         raise HTTPException(
@@ -127,11 +269,89 @@ async def list_appointments(
         )
 
     org_id = str(user.organization_id)
+    location_id_str = str(location_id) if location_id else None
+    
+    # Build cache key based on filters
+    cache_parts = ["list"]
+    if appointment_date:
+        cache_parts.append(f"d{appointment_date.isoformat()}")
+    if start_date:
+        cache_parts.append(f"sd{start_date.isoformat()}")
+    if end_date:
+        cache_parts.append(f"ed{end_date.isoformat()}")
+    if status_filter:
+        cache_parts.append(f"st{status_filter}")
+    if provider_id:
+        cache_parts.append(f"pv{provider_id}")
+    if patient_id:
+        cache_parts.append(f"pt{patient_id}")
+    if service_type_id:
+        cache_parts.append(f"sv{service_type_id}")
+    if patient_search:
+        cache_parts.append(f"ps{patient_search.lower()}")
+    
+    cache_key = entity_cache_key(
+        "appointments",
+        org_id,
+        suffix=":".join(cache_parts),
+        location_id=location_id_str,
+    )
+    
+    # Try cache first (skip cache for search queries to avoid cache explosion)
+    if not patient_search:
+        cached_data = await _cache.get(cache_key)
+        if cached_data is not None:
+            logger.debug(f"Cache hit: appointments for org {org_id}")
+            return cached_data
 
     async with get_user_scoped_client(user.access_token) as client:
-        filters = {"organization_id": user.organization_id}
+        # If patient_search is provided, first find matching patient IDs
+        matching_patient_ids: set[str] | None = None
+        if patient_search:
+            search_lower = patient_search.lower()
+            patients = await client.select(
+                "patients",
+                filters={"organization_id": user.organization_id},
+            )
+            # Use `or ""` to handle None values (not just missing keys)
+            matching_patient_ids = {
+                str(p["patient_id"])
+                for p in patients
+                if search_lower in (p.get("full_name") or "").lower()
+                or search_lower in (p.get("email") or "").lower()
+                or search_lower in (p.get("phone") or "").lower()
+            }
+            
+            # If no patients match, return empty list early
+            if not matching_patient_ids:
+                return []
+        
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters: Dict[str, str | UUID] = {"organization_id": user.organization_id, **location_filters}
+        
+        # Apply exact date filter
         if appointment_date:
             filters["appointment_date"] = appointment_date.isoformat()
+        
+        # Apply status filter
+        if status_filter:
+            filters["status"] = status_filter
+        
+        # Apply provider filter
+        if provider_id:
+            filters["provider_id"] = str(provider_id)
+        
+        # Apply patient filter (only if not using patient_search)
+        if patient_id and not patient_search:
+            filters["patient_id"] = str(patient_id)
+        
+        # Apply service type filter
+        if service_type_id:
+            filters["service_type_id"] = str(service_type_id)
 
         appointments = await client.select(
             "appointments",
@@ -139,23 +359,67 @@ async def list_appointments(
             order="appointment_date.asc,appointment_time.asc",
         )
         
+        # Filter by matching patient IDs (from patient_search)
+        if matching_patient_ids is not None:
+            appointments = [
+                apt for apt in appointments
+                if str(apt.get("patient_id", "")) in matching_patient_ids
+            ]
+        
+        # Apply date range filter in Python (PostgREST range filtering is complex)
+        if not appointment_date and (start_date or end_date):
+            filtered_appointments = []
+            for apt in appointments:
+                apt_date_str = apt.get("appointment_date")
+                if apt_date_str:
+                    if isinstance(apt_date_str, str):
+                        apt_date = date.fromisoformat(apt_date_str)
+                    else:
+                        apt_date = apt_date_str
+                    
+                    # Check date range
+                    if start_date and apt_date < start_date:
+                        continue
+                    if end_date and apt_date > end_date:
+                        continue
+                    
+                    filtered_appointments.append(apt)
+            appointments = filtered_appointments
+        
         # Fetch service types for enrichment
         service_types_map = await _fetch_service_types_map(client, org_id)
 
     # Enrich appointments with service type details
-    return [
+    result = [
         _enrich_appointment_with_service_type(apt, service_types_map)
         for apt in appointments
     ]
+    
+    # Cache the result (skip for search queries to avoid cache explosion)
+    if not patient_search:
+        await _cache.set(cache_key, result, CACHE_TTL["appointments"])
+    
+    return result
 
 
-@router.get("/{appointment_id}", response_model=Appointment)
+@router.get("/{appointment_id}", response_model=AppointmentDetail)
 async def get_appointment(
     appointment_id: UUID,
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("appointment:read")),
 ):
-    """Get a specific appointment with expanded service type details."""
+    """
+    Get a specific appointment with full details.
+    
+    Returns:
+    - Core appointment data
+    - Expanded service_type (name, duration, color, instructions)
+    - Patient details (full_name, email, phone, date_of_birth)
+    - Call details if booked by agent (call_id, summary, status, duration)
+    
+    This endpoint is designed for appointment detail views where all related
+    information is needed in a single request.
+    """
     if not user.organization_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -165,6 +429,7 @@ async def get_appointment(
     org_id = str(user.organization_id)
 
     async with get_user_scoped_client(user.access_token) as client:
+        # Fetch appointment
         appointments = await client.select(
             "appointments",
             filters={
@@ -178,10 +443,85 @@ async def get_appointment(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Appointment not found"
             )
 
+        apt_data = appointments[0]
+
         # Fetch service types for enrichment
         service_types_map = await _fetch_service_types_map(client, org_id)
+        
+        # Fetch patient details
+        patient_data = None
+        patient_id = apt_data.get("patient_id")
+        if patient_id:
+            patients = await client.select(
+                "patients",
+                filters={"patient_id": str(patient_id)},
+                limit=1,
+            )
+            if patients:
+                p = patients[0]
+                patient_data = AppointmentPatient(
+                    patient_id=p["patient_id"],
+                    full_name=p.get("full_name", "Unknown"),
+                    email=p.get("email"),
+                    phone=p.get("phone"),
+                    date_of_birth=p.get("date_of_birth"),
+                    address=p.get("address"),
+                    insurance_provider=p.get("insurance_provider"),
+                    insurance_id=p.get("insurance_id"),
+                    notes=p.get("notes"),
+                )
+        
+        # Fetch call details if agent_id is present (indicates agent-booked appointment)
+        call_data = None
+        agent_id = apt_data.get("agent_id")
+        if agent_id:
+            # Find calls with matching agent_id for this organization
+            # Order by started_at desc to get most recent
+            calls = await client.select(
+                "calls",
+                filters={
+                    "agent_id": agent_id,
+                    "organization_id": user.organization_id,
+                },
+                order="started_at.desc",
+                limit=5,  # Get recent calls to find the right one
+            )
+            
+            # Try to match by appointment date proximity or just use most recent
+            if calls:
+                # Use the most recent call with this agent
+                c = calls[0]
+                call_data = AppointmentCallSummary(
+                    call_id=c["call_id"],
+                    from_phone=c.get("from_phone", ""),
+                    to_phone=c.get("to_phone", ""),
+                    status=c.get("status", "unknown"),
+                    started_at=c["started_at"],
+                    ended_at=c.get("ended_at"),
+                    duration_seconds=c.get("duration_seconds"),
+                    summary=c.get("summary"),
+                    has_transcript=bool(c.get("final_transcript_id") or c.get("rough_transcript_id")),
+                )
 
-    return _enrich_appointment_with_service_type(appointments[0], service_types_map)
+    # Build enriched appointment
+    enriched_apt = _enrich_appointment_with_service_type(apt_data, service_types_map)
+    
+    return AppointmentDetail(
+        appointment_id=enriched_apt.appointment_id,
+        organization_id=enriched_apt.organization_id,
+        patient_id=enriched_apt.patient_id,
+        provider_id=enriched_apt.provider_id,
+        appointment_date=enriched_apt.appointment_date,
+        appointment_time=enriched_apt.appointment_time,
+        service_type_id=enriched_apt.service_type_id,
+        service_type=enriched_apt.service_type,
+        service_type_legacy=enriched_apt.service_type_legacy,
+        agent_id=enriched_apt.agent_id,
+        status=enriched_apt.status,
+        created_at=enriched_apt.created_at,
+        patient=patient_data,
+        call=call_data,
+    )
 
 
 @router.post("", response_model=Appointment, status_code=status.HTTP_201_CREATED)
@@ -204,16 +544,24 @@ async def create_appointment(
         )
 
     org_id = str(user.organization_id)
+    location_id = str(data.location_id)
 
     async with get_user_scoped_client(user.access_token) as client:
+        await ensure_location_access(user, client, str(data.location_id))
         # Validate service_type_id and get service type data
-        service_type_data = await _validate_service_type_id(client, org_id, data.service_type_id)
+        service_type_data = await _validate_service_type_id(
+            client,
+            org_id,
+            data.service_type_id,
+            location_id=location_id,
+        )
         duration_minutes = _get_duration_minutes(service_type_data)
         
         # Check for conflicts (same provider, date, time)
         conflicts = await client.select(
             "appointments",
             filters={
+                "location_id": str(data.location_id),
                 "provider_id": str(data.provider_id),
                 "appointment_date": data.appointment_date.isoformat(),
                 "appointment_time": data.appointment_time.isoformat(),
@@ -230,6 +578,7 @@ async def create_appointment(
         # Create appointment
         insert_data = {
             "organization_id": user.organization_id,
+            "location_id": str(data.location_id),
             "patient_id": str(data.patient_id),
             "provider_id": str(data.provider_id),
             "appointment_date": data.appointment_date.isoformat(),
@@ -277,6 +626,7 @@ async def create_appointment(
             schedule_block_data = {
                 "provider_id": str(data.provider_id),
                 "organization_id": user.organization_id,
+                "location_id": str(data.location_id),
                 "schedule_date": data.appointment_date.isoformat(),
                 "start_time": appointment_time_obj.isoformat(),
                 "end_time": end_time_obj.isoformat(),
@@ -315,13 +665,634 @@ async def create_appointment(
             "service_type_id": str(data.service_type_id),
             "service_type_name": service_type_data["name"],
             "status": apt_data.get("status", "scheduled"),
+            "location_id": str(apt_data.get("location_id")),
         },
         entity_type="appointment",
         entity_id=str(appointment_id),
+        location_id=str(apt_data.get("location_id")),
+        broadcast_scope="location",
+    )
+
+    # Trigger notifications in background (non-blocking)
+    async with get_user_scoped_client(user.access_token) as client:
+        # Fetch patient details for notifications
+        patients = await client.select(
+            "patients",
+            filters={"patient_id": str(data.patient_id)},
+            limit=1,
+        )
+        patient = patients[0] if patients else {}
+        
+        # Fetch provider name
+        provider_name = None
+        providers = await client.select(
+            "providers",
+            filters={"provider_id": str(data.provider_id)},
+            limit=1,
+        )
+        if providers:
+            provider_name = providers[0].get("name")
+        
+        # Fetch organization details
+        orgs = await client.select(
+            "organizations",
+            filters={"organization_id": org_id},
+            limit=1,
+        )
+        org = orgs[0] if orgs else {}
+    
+    trigger_appointment_notifications_background(
+        appointment_id=str(appointment_id),
+        organization_id=org_id,
+        patient_id=str(data.patient_id),
+        patient_name=patient.get("full_name", ""),
+        patient_phone=patient.get("phone"),
+        patient_email=patient.get("email"),
+        appointment_date=str(data.appointment_date),
+        appointment_time=str(data.appointment_time),
+        provider_name=provider_name,
+        service_name=service_type_data["name"],
+        preparation_instructions=service_type_data.get("preparation_instructions"),
+        org_twilio_phone=org.get("twilio_phone_number"),
+        org_name=org.get("name"),
+        org_email=org.get("email"),
+        org_address=org.get("address"),
+        org_phone=org.get("phone"),
     )
 
     return result
 
+
+@router.post("/agent", response_model=AppointmentCreateResponse, status_code=status.HTTP_201_CREATED)
+async def create_appointment_from_agent(
+    data: AppointmentCreateFromAgent,
+    _: None = Depends(verify_agent_api_key),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    x_call_id: Optional[str] = Header(None, alias="X-Call-ID"),
+):
+    """
+    Create appointment via AI agent.
+    
+    This endpoint is authenticated via X-API-Key header (AGENT_API_KEY).
+    Uses the same core logic as the user endpoint but:
+    - Requires organization_id in the request body
+    - Uses admin-scoped database client
+    - Optionally sends SMS/email confirmations based on request params
+    
+    **Authentication:** X-API-Key header with AGENT_API_KEY
+    
+    **Headers:**
+    - `X-API-Key`: Required. Agent API key.
+    - `Idempotency-Key`: Optional. Prevents duplicate appointment creation.
+    - `X-Call-ID`: Optional. For tracing/logging purposes.
+    
+    **Idempotency:**
+    - If `Idempotency-Key` is provided and matches a previous request, returns cached response.
+    - Duplicate requests return 409 if same provider/date/time is already booked.
+    
+    **Triggers:**
+    - Creates schedule block for the provider
+    - Invalidates caches
+    - Broadcasts WebSocket event
+    - Sends SMS confirmation (if send_sms=true and org has Twilio number)
+    - Sends email confirmation (if send_email=true and email is configured)
+    """
+    # Check idempotency key first (if provided)
+    if idempotency_key:
+        exists, cached_response = await check_idempotency_key(idempotency_key, namespace="appointments")
+        if exists and cached_response:
+            logger.info(f"Idempotency hit for appointment creation: {idempotency_key}")
+            # Return as AppointmentCreateResponse
+            return cached_response
+    
+    org_id = data.organization_id
+    location_id = str(data.location_id)
+
+    async with get_admin_scoped_client() as client:
+        # Validate location exists for org
+        locations = await client.select(
+            "locations",
+            filters={"organization_id": org_id, "location_id": location_id},
+            limit=1,
+        )
+        if not locations:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Location not found for organization",
+            )
+
+        # Validate service_type_id and get service type data
+        service_type_data = await _validate_service_type_id(
+            client,
+            org_id,
+            data.service_type_id,
+            location_id=location_id,
+        )
+        duration_minutes = _get_duration_minutes(service_type_data)
+        
+        # Check for conflicts (same provider, date, time)
+        conflicts = await client.select(
+            "appointments",
+            filters={
+                "provider_id": str(data.provider_id),
+                "location_id": location_id,
+                "appointment_date": data.appointment_date.isoformat(),
+                "appointment_time": data.appointment_time.isoformat(),
+                "status": "scheduled",
+            },
+        )
+
+        if conflicts:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Appointment slot already booked",
+            )
+
+        # Create appointment
+        insert_data = {
+            "organization_id": org_id,
+            "location_id": location_id,
+            "patient_id": str(data.patient_id),
+            "provider_id": str(data.provider_id),
+            "appointment_date": data.appointment_date.isoformat(),
+            "appointment_time": data.appointment_time.isoformat(),
+            "service_type_id": str(data.service_type_id),
+            "agent_id": data.agent_id,
+        }
+        
+        appointments = await client.insert("appointments", insert_data)
+
+        if not appointments:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create appointment",
+            )
+
+        appointment_id = appointments[0]["appointment_id"]
+        apt_data = appointments[0]
+        
+        # Create corresponding schedule block for the appointment
+        try:
+            appointment_time_obj = (
+                time.fromisoformat(apt_data["appointment_time"])
+                if isinstance(apt_data["appointment_time"], str)
+                else apt_data["appointment_time"]
+            )
+            
+            appointment_datetime = timedelta(
+                hours=appointment_time_obj.hour,
+                minutes=appointment_time_obj.minute,
+                seconds=appointment_time_obj.second
+            )
+            end_datetime = appointment_datetime + timedelta(minutes=duration_minutes)
+            
+            total_seconds = int(end_datetime.total_seconds())
+            end_hour = total_seconds // 3600
+            end_minute = (total_seconds % 3600) // 60
+            end_second = total_seconds % 60
+            end_time_obj = time(hour=end_hour, minute=end_minute, second=end_second)
+            
+            schedule_block_data = {
+                "provider_id": str(data.provider_id),
+                "organization_id": org_id,
+                "location_id": location_id,
+                "schedule_date": data.appointment_date.isoformat(),
+                "start_time": appointment_time_obj.isoformat(),
+                "end_time": end_time_obj.isoformat(),
+                "is_blocked": True,
+                "reason": f"Appointment: {service_type_data['name']}",
+            }
+            
+            await client.insert("provider_schedules", schedule_block_data)
+        except Exception as e:
+            logger.warning(f"Failed to create schedule block for appointment {appointment_id}: {e}")
+        
+        # Fetch patient details
+        patients = await client.select(
+            "patients",
+            filters={"patient_id": str(data.patient_id), "location_id": location_id},
+            limit=1,
+        )
+        patient = patients[0] if patients else {}
+        
+        # Fetch provider name
+        provider_name = None
+        providers = await client.select(
+            "providers",
+            filters={"provider_id": str(data.provider_id), "location_id": location_id},
+            limit=1,
+        )
+        if providers:
+            provider_name = providers[0].get("name")
+        
+        # Fetch organization details
+        orgs = await client.select(
+            "organizations",
+            filters={"organization_id": org_id},
+            limit=1,
+        )
+        org = orgs[0] if orgs else {}
+        
+        service_types_map = {str(service_type_data["service_type_id"]): service_type_data}
+
+    # Audit log
+    audit_logger.info(
+        json.dumps({
+            "timestamp": dt.utcnow().isoformat(),
+            "event": "appointment_created_by_agent",
+            "appointment_id": str(appointment_id),
+            "organization_id": org_id,
+            "patient_id": str(data.patient_id),
+            "provider_id": str(data.provider_id),
+            "agent_id": data.agent_id,
+            "location_id": str(apt_data.get("location_id")),
+        })
+    )
+
+    # Invalidate caches
+    await invalidate_appointments_cache(org_id)
+    await invalidate_analytics_cache(org_id)
+
+    # Enrich appointment for response
+    result = _enrich_appointment_with_service_type(apt_data, service_types_map)
+
+    # Broadcast WebSocket event
+    await ws_manager.broadcast_event(
+        organization_id=org_id,
+        event_type="appointment_created",
+        data={
+            "appointment_id": str(apt_data["appointment_id"]),
+            "patient_id": str(apt_data.get("patient_id", "")),
+            "provider_id": str(apt_data.get("provider_id", "")),
+            "agent_id": apt_data.get("agent_id"),
+            "appointment_date": apt_data.get("appointment_date"),
+            "appointment_time": str(apt_data.get("appointment_time", "")),
+            "service_type_id": str(data.service_type_id),
+            "service_type_name": service_type_data["name"],
+            "status": apt_data.get("status", "scheduled"),
+            "source": "agent",
+            "location_id": str(apt_data.get("location_id")),
+        },
+        entity_type="appointment",
+        location_id=str(apt_data.get("location_id")),
+        broadcast_scope="location",
+        entity_id=str(appointment_id),
+    )
+
+    # Send notifications (sync for agent to return status)
+    notification_results = {"sms": {}, "email": {}}
+    
+    if data.send_sms or data.send_email:
+        from app.utils.notifications import send_appointment_notifications
+        
+        notification_results = await send_appointment_notifications(
+            appointment_id=str(appointment_id),
+            organization_id=org_id,
+            patient_id=str(data.patient_id),
+            patient_name=patient.get("full_name", ""),
+            patient_phone=patient.get("phone"),
+            patient_email=patient.get("email"),
+            appointment_date=str(data.appointment_date),
+            appointment_time=str(data.appointment_time),
+            provider_name=provider_name,
+            service_name=service_type_data["name"],
+            preparation_instructions=service_type_data.get("preparation_instructions"),
+            org_twilio_phone=org.get("twilio_phone_number"),
+            org_name=org.get("name"),
+            org_email=org.get("email"),
+            org_address=org.get("address"),
+            org_phone=org.get("phone"),
+            send_sms=data.send_sms,
+            send_email=data.send_email,
+        )
+
+    response = AppointmentCreateResponse(
+        appointment=result,
+        notifications=notification_results,
+    )
+    
+    # Store in idempotency cache if key was provided
+    if idempotency_key:
+        await store_idempotency_key(
+            idempotency_key,
+            response.model_dump(mode="json"),
+            namespace="appointments",
+        )
+    
+    return response
+
+
+# =============================================================================
+# AGENT LOOKUP & CANCEL ENDPOINTS
+# =============================================================================
+
+@router.post(
+    "/agent/lookup",
+    response_model=AppointmentLookupResponse,
+    dependencies=[Depends(verify_agent_api_key)],
+    tags=["agent"],
+)
+async def lookup_appointments_from_agent(data: AppointmentLookupRequest):
+    """
+    Look up appointments for a patient.
+    
+    **Authentication:** Requires X-API-Key header with valid agent API key.
+    
+    **Lookup Methods:**
+    - By `patient_id` directly (most efficient)
+    - By `phone` to find patient first
+    - By `name` to find patient first
+    
+    **Response:**
+    - Returns list of appointments for the patient
+    - Defaults to future appointments only
+    - Set `include_past=true` for all appointments
+    """
+    org_id = data.organization_id
+    location_id = str(data.location_id)
+    
+    async with get_admin_scoped_client() as client:
+        patient_id = None
+        patient_name = None
+        
+        # Resolve patient_id
+        if data.patient_id:
+            patient_id = str(data.patient_id)
+            # Get patient name
+            patients = await client.select(
+                "patients",
+                filters={"patient_id": patient_id, "organization_id": org_id, "location_id": location_id},
+                limit=1,
+            )
+            if patients:
+                patient_name = patients[0].get("full_name")
+        
+        elif data.phone:
+            # Normalize phone and lookup
+            from app.routers.patients import _normalize_phone
+            normalized_phone = _normalize_phone(data.phone)
+            patients = await client.select(
+                "patients",
+                filters={"organization_id": org_id, "location_id": location_id, "phone": normalized_phone},
+                limit=1,
+            )
+            if patients:
+                patient_id = str(patients[0]["patient_id"])
+                patient_name = patients[0].get("full_name")
+        
+        elif data.name:
+            # Search by name
+            all_patients = await client.select(
+                "patients",
+                filters={"organization_id": org_id, "location_id": location_id},
+            )
+            name_lower = data.name.lower()
+            matches = [
+                p for p in all_patients
+                if name_lower in (p.get("full_name") or "").lower()
+            ]
+            if len(matches) == 1:
+                patient_id = str(matches[0]["patient_id"])
+                patient_name = matches[0].get("full_name")
+            elif len(matches) > 1:
+                # Multiple matches - return empty with message
+                return AppointmentLookupResponse(
+                    patient_id=None,
+                    patient_name=None,
+                    appointments=[],
+                    total_count=0,
+                )
+        
+        if not patient_id:
+            return AppointmentLookupResponse(
+                patient_id=None,
+                patient_name=None,
+                appointments=[],
+                total_count=0,
+            )
+        
+        # Fetch appointments for patient
+        appointments = await client.select(
+            "appointments",
+            filters={"patient_id": patient_id, "organization_id": org_id, "location_id": location_id},
+            order="appointment_date.asc,appointment_time.asc",
+        )
+        
+        # Filter by date
+        today = date.today()
+        if not data.include_past:
+            appointments = [
+                a for a in appointments
+                if date.fromisoformat(a["appointment_date"]) >= today
+                and a.get("status") not in ["cancelled", "completed", "no_show"]
+            ]
+        
+        # Limit results
+        appointments = appointments[:data.limit]
+        
+        # Fetch provider and service type names
+        provider_ids = {str(a["provider_id"]) for a in appointments if a.get("provider_id")}
+        service_type_ids = {str(a["service_type_id"]) for a in appointments if a.get("service_type_id")}
+        
+        providers_map = {}
+        if provider_ids:
+            providers = await client.select(
+                "providers",
+                filters={"organization_id": org_id, "location_id": location_id},
+            )
+            providers_map = {str(p["provider_id"]): p["name"] for p in providers}
+        
+        service_types_map = {}
+        if service_type_ids:
+            service_types = await client.select(
+                "service_types",
+                filters={"organization_id": org_id, "location_id": location_id},
+            )
+            service_types_map = {str(st["service_type_id"]): st["name"] for st in service_types}
+        
+        # Build response
+        items = []
+        for a in appointments:
+            items.append(AppointmentLookupItem(
+                appointment_id=a["appointment_id"],
+                appointment_date=a["appointment_date"],
+                appointment_time=a["appointment_time"],
+                service_type=service_types_map.get(str(a.get("service_type_id"))),
+                provider_name=providers_map.get(str(a.get("provider_id"))),
+                status=a.get("status", "scheduled"),
+            ))
+        
+        return AppointmentLookupResponse(
+            patient_id=UUID(patient_id),
+            patient_name=patient_name,
+            appointments=items,
+            total_count=len(items),
+        )
+
+
+@router.post(
+    "/agent/cancel",
+    response_model=AppointmentCancelResponse,
+    dependencies=[Depends(verify_agent_api_key)],
+    tags=["agent"],
+)
+async def cancel_appointment_from_agent(data: AppointmentCancelRequest):
+    """
+    Cancel an appointment with optional verification.
+    
+    **Authentication:** Requires X-API-Key header with valid agent API key.
+    
+    **Verification:**
+    - If `patient_id`, `phone`, or `name` provided, verifies they match the appointment
+    - Prevents accidental cancellation of wrong appointment
+    
+    **Response:**
+    - `success: true` — Appointment cancelled
+    - `success: false, error: "already_cancelled"` — Already cancelled
+    - `success: false, error: "verification_failed"` — Patient info doesn't match
+    """
+    org_id = data.organization_id
+    location_id = str(data.location_id)
+    
+    async with get_admin_scoped_client() as client:
+        # Fetch appointment
+        appointments = await client.select(
+            "appointments",
+            filters={
+                "appointment_id": str(data.appointment_id),
+                "organization_id": org_id,
+                "location_id": location_id,
+            },
+            limit=1,
+        )
+        
+        if not appointments:
+            return AppointmentCancelResponse(
+                success=False,
+                error="not_found",
+                message="Appointment not found",
+            )
+        
+        apt = appointments[0]
+        
+        # Check if already cancelled
+        if apt.get("status") == "cancelled":
+            return AppointmentCancelResponse(
+                success=False,
+                appointment_id=apt["appointment_id"],
+                cancelled_date=apt["appointment_date"],
+                cancelled_time=apt["appointment_time"],
+                error="already_cancelled",
+                message="This appointment was already cancelled",
+            )
+        
+        # Verification if requested
+        apt_patient_id = str(apt.get("patient_id"))
+        
+        if data.patient_id and str(data.patient_id) != apt_patient_id:
+            return AppointmentCancelResponse(
+                success=False,
+                error="verification_failed",
+                message="Patient ID does not match appointment",
+            )
+        
+        if data.phone or data.name:
+            # Fetch patient to verify
+            patients = await client.select(
+                "patients",
+                filters={"patient_id": apt_patient_id, "location_id": location_id},
+                limit=1,
+            )
+            
+            if patients:
+                patient = patients[0]
+                
+                if data.phone:
+                    from app.routers.patients import _normalize_phone
+                    normalized = _normalize_phone(data.phone)
+                    if patient.get("phone") != normalized:
+                        return AppointmentCancelResponse(
+                            success=False,
+                            error="verification_failed",
+                            message="Phone number does not match patient on appointment",
+                        )
+                
+                if data.name:
+                    if data.name.lower() not in (patient.get("full_name") or "").lower():
+                        return AppointmentCancelResponse(
+                            success=False,
+                            error="verification_failed",
+                            message="Patient name does not match appointment",
+                        )
+        
+        # Get service type name for response
+        service_type_name = None
+        if apt.get("service_type_id"):
+            service_types = await client.select(
+                "service_types",
+                filters={
+                    "service_type_id": str(apt["service_type_id"]),
+                    "location_id": location_id,
+                },
+                limit=1,
+            )
+            if service_types:
+                service_type_name = service_types[0].get("name")
+        
+        # Cancel the appointment
+        await client.update(
+            "appointments",
+            {"appointment_id": str(data.appointment_id), "location_id": location_id},
+            {"status": "cancelled"},
+        )
+        
+        # Delete schedule block
+        try:
+            blocks = await client.select(
+                "provider_schedules",
+                filters={
+                    "provider_id": str(apt["provider_id"]),
+                    "location_id": location_id,
+                    "schedule_date": apt["appointment_date"],
+                    "start_time": apt["appointment_time"],
+                    "is_blocked": True,
+                },
+            )
+            for block in blocks:
+                if "Appointment:" in (block.get("reason") or ""):
+                    await client.delete("provider_schedules", {"schedule_id": block["schedule_id"]})
+        except Exception as e:
+            logger.warning(f"Failed to delete schedule block: {e}")
+        
+        # Invalidate caches
+        await invalidate_appointments_cache(org_id, str(data.appointment_id))
+        await invalidate_analytics_cache(org_id)
+        
+        # Broadcast event
+        await ws_manager.broadcast_event(
+            organization_id=org_id,
+            event_type="appointment_cancelled",
+            data={
+                "appointment_id": str(apt["appointment_id"]),
+                "source": "agent",
+            },
+            entity_type="appointment",
+            entity_id=str(apt["appointment_id"]),
+        )
+        
+        return AppointmentCancelResponse(
+            success=True,
+            appointment_id=apt["appointment_id"],
+            cancelled_date=apt["appointment_date"],
+            cancelled_time=apt["appointment_time"],
+            service_type=service_type_name,
+            message="Appointment cancelled successfully",
+        )
+
+
+# =============================================================================
+# USER ENDPOINTS
+# =============================================================================
 
 @router.patch("/{appointment_id}", response_model=Appointment)
 async def update_appointment(

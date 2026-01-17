@@ -87,6 +87,9 @@ class ServiceTypeBase(BaseModel):
         description="Suggested days until follow-up appointment",
         examples=[7, 14, 30, 180],
     )
+    location_id: UUID = Field(
+        description="Location ID for this service type",
+    )
 
     @field_validator('name', mode='before')
     @classmethod
@@ -167,6 +170,7 @@ class ServiceTypeUpdate(BaseModel):
     max_per_day: Optional[int] = Field(default=None, ge=1, le=100)
     preparation_instructions: Optional[str] = Field(default=None, max_length=1000)
     follow_up_days: Optional[int] = Field(default=None, ge=1, le=365)
+    location_id: Optional[UUID] = Field(default=None)
 
     @field_validator('name', mode='before')
     @classmethod
@@ -210,6 +214,7 @@ class ServiceType(BaseModel):
     max_per_day: Optional[int] = None
     preparation_instructions: Optional[str] = None
     follow_up_days: Optional[int] = None
+    location_id: UUID
     created_at: datetime
     updated_at: datetime
 
@@ -223,6 +228,7 @@ class ServiceTypeSummary(BaseModel):
     duration_minutes: int
     color: Optional[str] = None
     is_active: bool
+    location_id: UUID
 
 
 class ServiceTypeForAgent(BaseModel):
@@ -241,6 +247,7 @@ class ServiceTypeForAgent(BaseModel):
     max_per_day: Optional[int] = None
     preparation_instructions: Optional[str] = None
     follow_up_days: Optional[int] = None
+    location_id: UUID
 
 
 

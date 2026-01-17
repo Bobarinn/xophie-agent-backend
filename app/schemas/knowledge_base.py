@@ -35,6 +35,10 @@ class KnowledgeBaseBase(BaseModel):
         max_length=FieldLimits.KB_CONTENT_MAX,
         description="The knowledge base content text",
     )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Optional location ID (null = org-wide)",
+    )
 
     @field_validator('topic', mode='before')
     @classmethod
@@ -99,6 +103,10 @@ class KnowledgeBaseUpdate(BaseModel):
         min_length=FieldLimits.KB_CONTENT_MIN,
         max_length=FieldLimits.KB_CONTENT_MAX,
     )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Optional location ID (null = org-wide)",
+    )
 
     @field_validator('topic', mode='before')
     @classmethod
@@ -138,6 +146,7 @@ class KnowledgeBase(KnowledgeBaseBase):
     chunk_count: Optional[int] = None
     page_number: Optional[int] = None
     metadata: Optional[Dict[str, Any]] = None
+    location_id: Optional[UUID] = None
     created_at: datetime
 
 
@@ -155,6 +164,7 @@ class KnowledgeBaseDocument(BaseModel):
     original_text: Optional[str] = None
     topic: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
+    location_id: Optional[UUID] = None
     chunk_count: int
     status: str  # 'active', 'archived', 'processing', 'failed'
     created_at: datetime
@@ -184,6 +194,10 @@ class KnowledgeBaseDocumentUpdate(BaseModel):
     )
     metadata: Optional[Dict[str, Any]] = Field(
         default=None,
+    )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Optional location ID (null = org-wide)",
     )
 
     @field_validator('topic', mode='before')
@@ -225,6 +239,7 @@ class KnowledgeBaseFileInfo(BaseModel):
     file_storage_url: Optional[str] = None
     original_text_preview: Optional[str] = None
     topic: Optional[str] = None
+    location_id: Optional[UUID] = None
     chunk_count: int
     created_at: datetime
     updated_at: datetime
@@ -286,6 +301,10 @@ class KnowledgeBaseSearchRequest(BaseModel):
         default="gpt-4o-mini",
         description="Model to use for answer generation",
         examples=["gpt-4o-mini", "gpt-4o"],
+    )
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Optional location filter (null = org-wide)",
     )
 
     @field_validator('query', mode='before')

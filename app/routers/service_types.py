@@ -5,6 +5,7 @@ from uuid import UUID
 from typing import List, Optional
 
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
+from app.auth.location_access import build_location_filters, ensure_location_access
 from app.auth.api_key import verify_agent_api_key
 from app.schemas.service_type import (
     ServiceType,
@@ -26,8 +27,12 @@ router = APIRouter(prefix="/service-types", tags=["service-types"])
 SERVICE_TYPES_CACHE_TTL = 300
 
 
-async def invalidate_service_types_cache(organization_id: str, service_type_id: Optional[str] = None):
-    """Invalidate service types cache for an organization."""
+async def invalidate_service_types_cache(
+    organization_id: str,
+    service_type_id: Optional[str] = None,
+    location_id: Optional[str] = None,
+):
+    """Invalidate service types cache for an organization (optionally scoped by location)."""
     # Invalidate list cache
     list_key = entity_cache_key("service_types", organization_id, suffix="list")
     await _cache.delete(list_key)
@@ -37,8 +42,12 @@ async def invalidate_service_types_cache(organization_id: str, service_type_id: 
     await _cache.delete(summary_key)
     
     # Invalidate agent cache
-    agent_key = entity_cache_key("service_types", organization_id, suffix="agent")
-    await _cache.delete(agent_key)
+    if location_id:
+        agent_key = entity_cache_key("service_types", organization_id, suffix=f"agent:{location_id}")
+        await _cache.delete(agent_key)
+    else:
+        agent_key = entity_cache_key("service_types", organization_id, suffix="agent")
+        await _cache.delete(agent_key)
     
     # Invalidate specific item cache
     if service_type_id:
@@ -60,6 +69,7 @@ async def invalidate_service_types_cache(organization_id: str, service_type_id: 
 )
 async def list_service_types_for_agent(
     organization_id: UUID = Query(..., description="Organization ID"),
+    location_id: UUID = Query(..., description="Location ID"),
     include_inactive: bool = Query(False, description="Include inactive service types"),
 ):
     """
@@ -75,7 +85,8 @@ async def list_service_types_for_agent(
     **Authentication**: Requires AGENT_API_KEY header.
     """
     org_id = str(organization_id)
-    cache_key = entity_cache_key("service_types", org_id, suffix="agent")
+    location_id_str = str(location_id)
+    cache_key = entity_cache_key("service_types", org_id, suffix=f"agent:{location_id_str}")
     
     # Check cache (only for active services without flag)
     if not include_inactive:
@@ -84,7 +95,7 @@ async def list_service_types_for_agent(
             return cached
     
     async with get_admin_scoped_client() as client:
-        filters = {"organization_id": org_id}
+        filters = {"organization_id": org_id, "location_id": location_id_str}
         if not include_inactive:
             filters["is_active"] = True
         
@@ -110,6 +121,7 @@ async def list_service_types_for_agent(
 @router.get("", response_model=List[ServiceType])
 async def list_service_types(
     include_inactive: bool = Query(False, description="Include inactive service types"),
+    location_id: Optional[UUID] = Query(None, description="Filter by location ID"),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("service_type:read")),
 ):
@@ -131,14 +143,24 @@ async def list_service_types(
     
     # Only cache active list
     if not include_inactive:
-        cache_key = entity_cache_key("service_types", org_id, suffix="list")
+        cache_key = entity_cache_key(
+            "service_types",
+            org_id,
+            suffix="list",
+            location_id=str(location_id) if location_id else None,
+        )
         cached = await _cache.get(cache_key)
         if cached is not None:
             logger.debug(f"Cache hit: service types list for org {org_id}")
             return cached
 
     async with get_user_scoped_client(user.access_token) as client:
-        filters = {"organization_id": user.organization_id}
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters = {"organization_id": user.organization_id, **location_filters}
         if not include_inactive:
             filters["is_active"] = True
         
@@ -159,6 +181,7 @@ async def list_service_types(
 
 @router.get("/summary", response_model=List[ServiceTypeSummary])
 async def list_service_types_summary(
+    location_id: Optional[UUID] = Query(None, description="Filter by location ID"),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("service_type:read")),
 ):
@@ -174,17 +197,28 @@ async def list_service_types_summary(
         )
 
     org_id = str(user.organization_id)
-    cache_key = entity_cache_key("service_types", org_id, suffix="summary")
+    cache_key = entity_cache_key(
+        "service_types",
+        org_id,
+        suffix="summary",
+        location_id=str(location_id) if location_id else None,
+    )
     
     cached = await _cache.get(cache_key)
     if cached is not None:
         return cached
 
     async with get_user_scoped_client(user.access_token) as client:
+        location_filters = await build_location_filters(
+            user,
+            client,
+            str(location_id) if location_id else None,
+        )
+        filters = {"organization_id": user.organization_id, "is_active": True, **location_filters}
         service_types = await client.select(
             "service_types",
-            filters={"organization_id": user.organization_id, "is_active": True},
-            select="service_type_id,name,duration_minutes,color,is_active",
+            filters=filters,
+            select="service_type_id,name,duration_minutes,color,is_active,location_id",
             order="display_order.asc,name.asc",
         )
 
@@ -253,11 +287,13 @@ async def create_service_type(
         )
 
     async with get_user_scoped_client(user.access_token) as client:
+        await ensure_location_access(user, client, str(data.location_id))
         # Check for duplicate name
         existing = await client.select(
             "service_types",
             filters={
                 "organization_id": user.organization_id,
+                "location_id": str(data.location_id),
                 "name": data.name,
             },
         )
@@ -289,7 +325,7 @@ async def create_service_type(
     log_audit(user, "/service-types", "create", "service_type", str(service_type_id))
 
     # Invalidate cache
-    await invalidate_service_types_cache(org_id)
+    await invalidate_service_types_cache(org_id, location_id=str(service_types[0].get("location_id")))
 
     # Broadcast WebSocket event
     st_data = service_types[0]
@@ -301,9 +337,12 @@ async def create_service_type(
             "name": st_data.get("name"),
             "duration_minutes": st_data.get("duration_minutes"),
             "color": st_data.get("color"),
+            "location_id": str(st_data.get("location_id")),
         },
         entity_type="service_type",
         entity_id=str(service_type_id),
+        location_id=str(st_data.get("location_id")),
+        broadcast_scope="location",
     )
 
     return ServiceType(**service_types[0])
@@ -336,6 +375,8 @@ async def update_service_type(
         )
 
     async with get_user_scoped_client(user.access_token) as client:
+        if "location_id" in update_data and update_data["location_id"]:
+            await ensure_location_access(user, client, str(update_data["location_id"]))
         # Check if name is being changed and would conflict
         if "name" in update_data:
             existing = await client.select(
@@ -378,7 +419,11 @@ async def update_service_type(
     )
 
     # Invalidate cache
-    await invalidate_service_types_cache(org_id, str(service_type_id))
+    await invalidate_service_types_cache(
+        org_id,
+        str(service_type_id),
+        location_id=str(service_types[0].get("location_id")),
+    )
 
     # Broadcast WebSocket event
     st_data = service_types[0]
@@ -392,9 +437,12 @@ async def update_service_type(
             "color": st_data.get("color"),
             "is_active": st_data.get("is_active"),
             "changes": list(update_data.keys()),
+            "location_id": str(st_data.get("location_id")),
         },
         entity_type="service_type",
         entity_id=str(service_type_id),
+        location_id=str(st_data.get("location_id")),
+        broadcast_scope="location",
     )
 
     return ServiceType(**service_types[0])
@@ -450,7 +498,11 @@ async def delete_service_type(
     log_audit(user, f"/service-types/{service_type_id}", "delete", "service_type", str(service_type_id))
 
     # Invalidate cache
-    await invalidate_service_types_cache(org_id, str(service_type_id))
+    await invalidate_service_types_cache(
+        org_id,
+        str(service_type_id),
+        location_id=str(existing[0].get("location_id")),
+    )
 
     # Broadcast WebSocket event
     await ws_manager.broadcast_event(
@@ -487,7 +539,16 @@ async def reorder_service_types(
             detail="Order list cannot be empty",
         )
 
+    location_ids: set[str] = set()
     async with get_user_scoped_client(user.access_token) as client:
+        # Fetch location_ids for invalidation
+        existing = await client.select(
+            "service_types",
+            filters={"service_type_id": [str(id) for id in order]},
+            select="service_type_id,location_id",
+        )
+        location_ids = {str(st.get("location_id")) for st in existing if st.get("location_id")}
+
         # Update display_order for each service type
         for index, service_type_id in enumerate(order):
             await client.update(
@@ -503,8 +564,12 @@ async def reorder_service_types(
     
     log_audit(user, "/service-types/reorder", "reorder", "service_type", None, {"order": [str(id) for id in order]})
 
-    # Invalidate cache
-    await invalidate_service_types_cache(org_id)
+    # Invalidate cache (per location)
+    if location_ids:
+        for loc_id in location_ids:
+            await invalidate_service_types_cache(org_id, location_id=loc_id)
+    else:
+        await invalidate_service_types_cache(org_id)
 
     # Broadcast WebSocket event
     await ws_manager.broadcast_event(
