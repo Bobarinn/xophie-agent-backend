@@ -163,8 +163,32 @@ class ProviderBase(BaseModel):
 
 
 class ProviderCreate(ProviderBase):
-    """Schema for creating a provider. Inherits all validation from ProviderBase."""
-    pass
+    """
+    Schema for creating a provider. Inherits all validation from ProviderBase.
+    
+    Optional dentist account creation:
+    - If create_dentist_account is True, creates a linked dentist profile
+    - Bidirectional link: providers.profile_id <-> profiles.provider_id
+    """
+    create_dentist_account: bool = Field(
+        default=False,
+        description="Whether to create a linked dentist user account",
+    )
+    dentist_email: Optional[str] = Field(
+        default=None,
+        description="Email for dentist account (required if create_dentist_account is True)",
+    )
+    dentist_full_name: Optional[str] = Field(
+        default=None,
+        description="Full name for dentist account (optional, defaults to provider name)",
+    )
+
+    @model_validator(mode='after')
+    def validate_dentist_account(self):
+        """Validate dentist account fields if create_dentist_account is True."""
+        if self.create_dentist_account and not self.dentist_email:
+            raise ValueError('dentist_email is required when create_dentist_account is True')
+        return self
 
 
 class ProviderUpdate(BaseModel):
@@ -293,5 +317,8 @@ class Provider(BaseModel):
         description="DEPRECATED: Legacy text-based service types. Use service_types instead.",
     )
     working_hours: Dict[str, Any] = Field(default_factory=dict)
-    location_id: UUID
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this provider (may be None during migration)",
+    )
     created_at: datetime

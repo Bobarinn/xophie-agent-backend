@@ -1,5 +1,4 @@
 """Organization routes."""
-import re
 import logging
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
@@ -153,12 +152,12 @@ async def onboard_organization(
             }
             await admin_client.insert("profiles", profile_insert_data)
 
-        # Create default agent with agent_id based on org name
-        # Create slug from org name for agent_id (lowercase, replace spaces with hyphens, remove special chars)
-        org_slug = re.sub(r'[^a-z0-9]+', '-', data.name.lower().strip())
-        org_slug = re.sub(r'^-+|-+$', '', org_slug)  # Remove leading/trailing hyphens
-        agent_id = f"{org_slug}-agent"
-        agent_name = f"{data.name} Agent"
+        # Create default agent for the default location
+        # Generate agent_id (format: org_id-random-hex)
+        import uuid
+        agent_id = f"{org_id}-{uuid.uuid4().hex[:8]}"
+        agent_name = f"{location_name} Assistant"
+        default_voice_id = "alloy"  # Default voice ID
         
         await admin_client.insert(
             "agents",
@@ -168,8 +167,9 @@ async def onboard_organization(
                 "location_id": default_location_id,
                 "agent_name": agent_name,
                 "office_name": data.name,
-                "system_prompt": "You are a helpful dental office assistant.",
-                "first_message": "Hello! How can I help you today?",
+                "system_prompt": "You are a helpful dental office assistant. Be friendly and professional. Help patients schedule appointments and answer questions about services.",
+                "first_message": "Hello! Thank you for calling. How can I help you today?",
+                "voice_id": default_voice_id,
             },
         )
 
@@ -187,6 +187,16 @@ async def onboard_organization(
         "entity_id": str(org_id),
     }
     audit_logger.info(f"AUDIT: {log_data}")
+
+    # Send onboarding completion notification (background task)
+    from app.utils.event_notifications import trigger_onboarding_completion_notification_background
+    trigger_onboarding_completion_notification_background(
+        organization_id=str(org_id),
+        organization_name=data.name,
+        owner_email=user_email or "",
+        owner_name=data.full_name,
+        location_name=location_name,
+    )
 
     return Organization(**org)
 

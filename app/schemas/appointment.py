@@ -230,7 +230,10 @@ class Appointment(BaseModel):
         description="DEPRECATED: Legacy text-based service type. Use service_type instead.",
     )
     agent_id: Optional[str] = None
-    location_id: UUID
+    location_id: Optional[UUID] = Field(
+        default=None,
+        description="Location ID for this appointment (may be None during migration)",
+    )
     status: str = "scheduled"
     created_at: datetime
 

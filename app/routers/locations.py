@@ -1,18 +1,70 @@
 """Location routes."""
 import logging
+import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from uuid import UUID
 from typing import List
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
 from app.schemas.location import Location, LocationCreate, LocationUpdate
-from app.supabase.client import get_user_scoped_client
-from app.utils.cache import _cache, entity_cache_key, CACHE_TTL
+from app.supabase.client import get_user_scoped_client, get_admin_scoped_client
+from app.utils.cache import _cache, entity_cache_key, CACHE_TTL, invalidate_agents_cache
 from app.utils.logging import log_audit
 from app.utils.websocket_manager import manager as ws_manager
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/locations", tags=["locations"])
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+async def create_default_agent_for_location(
+    organization_id: str,
+    location_id: str,
+    location_name: str,
+    organization_name: str,
+) -> str:
+    """
+    Create a default agent for a location with default values.
+    
+    Returns:
+        agent_id: The created agent's ID
+    """
+    # Generate agent_id (format: org_id-random-hex)
+    agent_id = f"{organization_id}-{uuid.uuid4().hex[:8]}"
+    
+    # Default agent values
+    agent_name = f"{location_name} Assistant"
+    office_name = organization_name or location_name
+    system_prompt = "You are a helpful dental office assistant. Be friendly and professional. Help patients schedule appointments and answer questions about services."
+    first_message = "Hello! Thank you for calling. How can I help you today?"
+    default_voice_id = "alloy"  # Default voice ID
+    
+    async with get_admin_scoped_client() as client:
+        agents = await client.insert(
+            "agents",
+            {
+                "agent_id": agent_id,
+                "organization_id": organization_id,
+                "location_id": location_id,
+                "agent_name": agent_name,
+                "office_name": office_name,
+                "system_prompt": system_prompt,
+                "first_message": first_message,
+                "voice_id": default_voice_id,
+            },
+        )
+        
+        if not agents:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create default agent for location",
+            )
+        
+        logger.info(f"✅ Created default agent {agent_id} for location {location_id}")
+        return agent_id
 
 
 @router.get("", response_model=List[Location])
@@ -101,6 +153,18 @@ async def create_location(
         )
 
     org_id = str(user.organization_id)
+    
+    # Get organization name for agent creation
+    org_name = None
+    async with get_user_scoped_client(user.access_token) as client:
+        orgs = await client.select(
+            "organizations",
+            filters={"organization_id": org_id},
+            limit=1,
+        )
+        if orgs:
+            org_name = orgs[0].get("name")
+    
     async with get_user_scoped_client(user.access_token) as client:
         created = await client.insert(
             "locations",
@@ -115,16 +179,78 @@ async def create_location(
             detail="Failed to create location",
         )
     location = created[0]
+    location_id = str(location["location_id"])
+    location_name = location.get("name", "Location")
+
+    # Automatically create default agent for this location
+    try:
+        agent_id = await create_default_agent_for_location(
+            organization_id=org_id,
+            location_id=location_id,
+            location_name=location_name,
+            organization_name=org_name,
+        )
+        
+        # Invalidate agents cache
+        await invalidate_agents_cache(org_id)
+        
+        # Broadcast agent created event
+        await ws_manager.broadcast_event(
+            organization_id=org_id,
+            event_type="agent_created",
+            data={
+                "agent_id": agent_id,
+                "agent_name": f"{location_name} Assistant",
+                "office_name": org_name or location_name,
+                "location_id": location_id,
+                "source": "auto_created_with_location",
+            },
+            entity_type="agent",
+            entity_id=agent_id,
+            location_id=location_id,
+            broadcast_scope="location",
+        )
+        
+        logger.info(f"✅ Auto-created agent {agent_id} for location {location_id}")
+    except Exception as e:
+        logger.error(f"Failed to create default agent for location {location_id}: {e}", exc_info=True)
+        # Don't fail location creation if agent creation fails - log error and continue
+        # The user can manually create an agent later if needed
 
     await _cache.delete(entity_cache_key("locations", org_id))
     await ws_manager.broadcast_event(
         organization_id=org_id,
         event_type="location_created",
-        data={"location_id": location["location_id"]},
+        data={"location_id": location_id},
         entity_type="location",
-        entity_id=str(location["location_id"]),
+        entity_id=location_id,
     )
-    log_audit(user, "/locations", "create", "location", str(location["location_id"]))
+    log_audit(user, "/locations", "create", "location", location_id)
+    
+    # Send location creation notification (background task)
+    # Get owner email for notification
+    owner_email = None
+    try:
+        async with get_user_scoped_client(user.access_token) as client:
+            profiles = await client.select(
+                "profiles",
+                filters={"organization_id": org_id, "role": "owner"},
+                limit=1,
+            )
+            if profiles:
+                owner_email = profiles[0].get("email")
+    except Exception as e:
+        logger.warning(f"Failed to fetch owner email for location notification: {e}")
+    
+    if owner_email:
+        from app.utils.event_notifications import trigger_location_created_notification_background
+        trigger_location_created_notification_background(
+            organization_id=org_id,
+            location_id=location_id,
+            location_name=location_name,
+            owner_email=owner_email,
+        )
+    
     return location
 
 

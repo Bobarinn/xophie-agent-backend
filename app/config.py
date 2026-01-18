@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     twilio_account_sid: str | None = None
     twilio_auth_token: str | None = None
     
+    # Resend Configuration (for email notifications)
+    resend_api_key: str | None = None  # RESEND_API_KEY
+    resend_from_email: str | None = None  # RESEND_FROM_EMAIL (e.g., "noreply@yourdomain.com")
+    resend_from_name: str = "Dental Office"  # RESEND_FROM_NAME
+    
     # Frontend URL (for confirmation links in SMS/email)
     frontend_url: str = "http://localhost:3000"
     

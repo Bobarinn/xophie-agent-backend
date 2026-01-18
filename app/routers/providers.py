@@ -91,6 +91,7 @@ async def _enrich_provider_with_service_types(
         service_types=expanded_service_types,
         service_types_legacy=provider_data.get("service_types_legacy"),
         working_hours=provider_data.get("working_hours", {}),
+        location_id=UUID(str(provider_data["location_id"])) if provider_data.get("location_id") is not None else None,
         created_at=provider_data["created_at"],
     )
 
@@ -898,8 +899,9 @@ async def list_providers(
                 if service_type_id_str in [str(st_id) for st_id in (p.get("service_type_ids") or [])]
             ]
         
-        # Fetch service types for enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types for enrichment (with location_id if filtering by location)
+        location_id_str = str(location_id) if location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
 
     # Enrich providers with service type details
     result = [
@@ -956,13 +958,91 @@ async def create_provider(
             )
 
         provider_id = providers[0]["provider_id"]
-        log_audit(user, "/providers", "create", "provider", str(provider_id))
+        
+        # Create dentist account if requested
+        profile_id = None
+        if data.create_dentist_account and data.dentist_email:
+            try:
+                # Create Supabase user
+                async with httpx.AsyncClient() as http_client:
+                    signup_url = f"{settings.supabase_url}/auth/v1/admin/users"
+                    headers = {
+                        "apikey": settings.supabase_service_role_key,
+                        "Authorization": f"Bearer {settings.supabase_service_role_key}",
+                        "Content-Type": "application/json",
+                    }
+                    # Generate temporary password (user will need to reset)
+                    import secrets
+                    temp_password = secrets.token_urlsafe(16)
+                    
+                    payload = {
+                        "email": data.dentist_email,
+                        "password": temp_password,
+                        "email_confirm": True,  # Auto-confirm email
+                        "user_metadata": {
+                            "full_name": data.dentist_full_name or data.name,
+                            "provider_id": str(provider_id),
+                        },
+                    }
+                    
+                    response = await http_client.post(signup_url, headers=headers, json=payload)
+                    
+                    if response.status_code == 200:
+                        auth_user = response.json()
+                        dentist_user_id = auth_user["id"]
+                        
+                        # Create profile with bidirectional link
+                        async with get_admin_scoped_client() as admin_client:
+                            profile_data = {
+                                "id": dentist_user_id,
+                                "organization_id": user.organization_id,
+                                "role": "dentist",
+                                "full_name": data.dentist_full_name or data.name,
+                                "email": data.dentist_email,
+                                "provider_id": str(provider_id),
+                                "default_location_id": str(data.location_id),
+                            }
+                            
+                            await admin_client.insert("profiles", profile_data)
+                            
+                            # Update provider with profile_id
+                            await admin_client.update(
+                                "providers",
+                                {"provider_id": str(provider_id)},
+                                {"profile_id": dentist_user_id},
+                            )
+                            
+                            profile_id = dentist_user_id
+                            
+                            logger.info(f"Created dentist account for provider {provider_id}: {dentist_user_id}")
+                            
+                            # TODO: Send invite email with password reset link
+                            # For now, log the temp password (remove in production!)
+                            logger.warning(f"[DEV] Dentist temp password for {data.dentist_email}: {temp_password}")
+                    else:
+                        logger.error(f"Failed to create dentist account: {response.text}")
+            except Exception as e:
+                logger.error(f"Error creating dentist account: {e}")
+                # Don't fail provider creation if dentist account creation fails
+        
+        log_audit(
+            user,
+            "/providers",
+            "create",
+            "provider",
+            str(provider_id),
+            {
+                "created_dentist_account": data.create_dentist_account,
+                "profile_id": str(profile_id) if profile_id else None,
+            },
+        )
 
         # Invalidate cache
         await invalidate_providers_cache(org_id)
 
-        # Fetch service types for enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types for enrichment (with location_id)
+        location_id_str = str(data.location_id) if data.location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
 
     # Enrich provider with service type details
     result = await _enrich_provider_with_service_types(providers[0], service_types_map)
@@ -1047,8 +1127,10 @@ async def update_provider(
         # Invalidate cache
         await invalidate_providers_cache(org_id, str(provider_id))
 
-        # Fetch service types for enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types for enrichment (with location_id from provider or update)
+        provider_location_id = providers[0].get("location_id") or (update_data.get("location_id") if "location_id" in update_data else None)
+        location_id_str = str(provider_location_id) if provider_location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
 
     # Enrich provider with service type details
     result = await _enrich_provider_with_service_types(providers[0], service_types_map)

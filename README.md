@@ -297,3 +297,5 @@ Proprietary - Internal Use Only
 
 source venv/bin/activate
 python3 -m uvicorn app.main:app --reload
+
+ngrok http --url=naturally-feasible-cat.ngrok-free.app 8000

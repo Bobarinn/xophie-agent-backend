@@ -1,6 +1,7 @@
 """Agent routes with caching and real-time updates."""
 import logging
 from typing import Optional
+from uuid import UUID
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from app.auth.deps import get_current_user_context, UserContext, require_permissions
@@ -143,13 +144,25 @@ async def get_agent_config(
                     email=location.get("email"),
                 )
 
+        # Set default voice_id if not present
+        voice_id = agent.get("voice_id")
+        if not voice_id:
+            voice_id = "alloy"  # Default voice ID
+            # Optionally update the agent in the database with default voice_id
+            # (commented out to avoid side effects on read endpoint)
+            # await client.update(
+            #     "agents",
+            #     {"agent_id": agent_id},
+            #     {"voice_id": voice_id},
+            # )
+        
         return AgentConfigResponse(
             agent_id=agent["agent_id"],
             organization_id=str(org_id) if org_id else "",
             location_id=str(location_id) if location_id else None,
             system_prompt=agent.get("system_prompt"),
             first_message=agent.get("first_message"),
-            voice_id=agent.get("voice_id"),
+            voice_id=voice_id,
             agent_name=agent.get("agent_name"),
             office_name=agent.get("office_name"),
             organization=org_data,
@@ -164,11 +177,17 @@ async def get_agent_config(
 
 @router.get("", response_model=list[Agent])
 async def list_agents(
+    location_id: Optional[UUID] = Query(None, description="Filter by location ID"),
     user: UserContext = Depends(get_current_user_context),
     _: None = Depends(require_permissions("agent:read")),
 ):
     """
     List agents for the current organization.
+    
+    **Query Parameters:**
+    - `location_id`: Optional. Filter agents by specific location. If not provided:
+      - Owners/Admins: See agents from all locations
+      - Others: See agents from their assigned locations only
     
     Response is cached for 5 minutes. Cache is invalidated when agents are
     created, updated, or deleted. WebSocket events are broadcast for real-time updates.
@@ -180,17 +199,20 @@ async def list_agents(
         )
 
     org_id = str(user.organization_id)
-    cache_key = entity_cache_key("agents", org_id, suffix="list")
+    location_id_str = str(location_id) if location_id else None
+    
+    # Build cache key with location_id to avoid cross-location cache pollution
+    cache_key = entity_cache_key("agents", org_id, suffix="list", location_id=location_id_str)
     
     # Try cache first
     cached_data = await _cache.get(cache_key)
     if cached_data is not None:
-        logger.debug(f"Cache hit: agents list for org {org_id}")
+        logger.debug(f"Cache hit: agents list for org {org_id}, location {location_id_str}")
         return cached_data
 
     # Cache miss - fetch from database
     async with get_user_scoped_client(user.access_token) as client:
-        location_filters = await build_location_filters(user, client, None)
+        location_filters = await build_location_filters(user, client, location_id_str)
         filters = {"organization_id": user.organization_id, **location_filters}
         agents = await client.select(
             "agents",
@@ -201,6 +223,66 @@ async def list_agents(
     result = [Agent(**agent) for agent in agents]
     
     # Cache the result
+    await _cache.set(cache_key, result, CACHE_TTL["agents"])
+    
+    return result
+
+
+@router.get("/by-location/{location_id}", response_model=Optional[Agent])
+async def get_agent_by_location(
+    location_id: UUID,
+    user: UserContext = Depends(get_current_user_context),
+    _: None = Depends(require_permissions("agent:read")),
+):
+    """
+    Get the agent for a specific location.
+    
+    **Use Case:** Frontend can call this when switching locations to get the agent
+    configuration for that location. Returns None if no agent exists for the location.
+    
+    **Query Parameters:**
+    - `location_id`: Required. The location to get the agent for.
+    
+    **Response:**
+    - Returns the agent if one exists for the location
+    - Returns None if no agent exists for the location (frontend should handle creating one)
+    """
+    if not user.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User does not belong to an organization",
+        )
+
+    org_id = str(user.organization_id)
+    location_id_str = str(location_id)
+    
+    # Build cache key with location_id
+    cache_key = entity_cache_key("agents", org_id, suffix=f"by_location:{location_id_str}", location_id=location_id_str)
+    
+    # Try cache first
+    cached_data = await _cache.get(cache_key)
+    if cached_data is not None:
+        logger.debug(f"Cache hit: agent for location {location_id_str}")
+        return cached_data
+
+    async with get_user_scoped_client(user.access_token) as client:
+        # Verify user has access to this location
+        await ensure_location_access(user, client, location_id_str)
+        
+        # Fetch agent for this location
+        agents = await client.select(
+            "agents",
+            filters={
+                "organization_id": user.organization_id,
+                "location_id": location_id_str,
+            },
+            limit=1,
+            order="created_at.desc",  # Get most recently created if multiple exist
+        )
+
+    result = Agent(**agents[0]) if agents else None
+    
+    # Cache the result (even if None, to avoid repeated queries)
     await _cache.set(cache_key, result, CACHE_TTL["agents"])
     
     return result

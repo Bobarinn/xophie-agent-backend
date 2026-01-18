@@ -813,9 +813,9 @@ async def _search_with_query(
             )
             
             entries_with_embeddings = [e for e in all_entries if e.get("embedding")]
-            if data.location_id:
+            if location_id:
                 entries_with_embeddings = [
-                    e for e in entries_with_embeddings if str(e.get("location_id")) == data.location_id
+                    e for e in entries_with_embeddings if str(e.get("location_id")) == location_id
                 ]
             
             if not entries_with_embeddings:
@@ -852,8 +852,8 @@ async def _search_with_query(
     if use_hybrid_search:
         async with get_user_scoped_client(access_token) as client:
             filters = {"organization_id": str(org_id)}
-            if request.location_id:
-                filters["location_id"] = str(request.location_id)
+            if location_id:
+                filters["location_id"] = location_id
             all_documents = await client.select(
                 "knowledge_base",
                 filters=filters,

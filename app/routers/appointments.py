@@ -133,6 +133,7 @@ def _enrich_appointment_with_service_type(
         service_type=expanded_service_type,
         service_type_legacy=appointment_data.get("service_type_legacy"),
         agent_id=appointment_data.get("agent_id"),
+        location_id=UUID(str(appointment_data["location_id"])) if appointment_data.get("location_id") is not None else None,
         status=appointment_data.get("status", "scheduled"),
         created_at=appointment_data["created_at"],
     )
@@ -386,8 +387,9 @@ async def list_appointments(
                     filtered_appointments.append(apt)
             appointments = filtered_appointments
         
-        # Fetch service types for enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types for enrichment (with location_id if available)
+        location_id_str = str(location_id) if location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
 
     # Enrich appointments with service type details
     result = [
@@ -445,8 +447,10 @@ async def get_appointment(
 
         apt_data = appointments[0]
 
-        # Fetch service types for enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types for enrichment (with location_id if available)
+        location_id = apt_data.get("location_id")
+        location_id_str = str(location_id) if location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
         
         # Fetch patient details
         patient_data = None
@@ -517,6 +521,7 @@ async def get_appointment(
         service_type=enriched_apt.service_type,
         service_type_legacy=enriched_apt.service_type_legacy,
         agent_id=enriched_apt.agent_id,
+        location_id=location_id,  # Use the location_id extracted from apt_data
         status=enriched_apt.status,
         created_at=enriched_apt.created_at,
         patient=patient_data,
@@ -1280,6 +1285,47 @@ async def cancel_appointment_from_agent(data: AppointmentCancelRequest):
             entity_id=str(apt["appointment_id"]),
         )
         
+        # Send cancellation notification (background task)
+        try:
+            # Fetch patient details for notification
+            patient_id = apt.get("patient_id")
+            patients = await client.select(
+                "patients",
+                filters={"patient_id": str(patient_id), "location_id": location_id},
+                limit=1,
+            ) if patient_id else []
+            
+            patient = patients[0] if patients else {}
+            
+            # Fetch organization details
+            orgs = await client.select(
+                "organizations",
+                filters={"organization_id": org_id},
+                limit=1,
+            )
+            org = orgs[0] if orgs else {}
+            
+            from app.utils.event_notifications import send_appointment_cancellation_notification
+            await send_appointment_cancellation_notification(
+                appointment_id=str(apt["appointment_id"]),
+                organization_id=org_id,
+                patient_id=str(patient_id) if patient_id else "",
+                patient_name=patient.get("full_name", "Patient"),
+                patient_phone=patient.get("phone"),
+                patient_email=patient.get("email"),
+                appointment_date=str(apt.get("appointment_date")),
+                appointment_time=str(apt.get("appointment_time", "")),
+                service_name=service_type_name,
+                practice_name=org.get("name"),
+                practice_phone=org.get("phone"),
+                org_twilio_phone=org.get("twilio_phone_number"),
+                cancellation_reason=data.reason,
+                send_sms=True,
+                send_email=True,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to send cancellation notification: {e}")
+        
         return AppointmentCancelResponse(
             success=True,
             appointment_id=apt["appointment_id"],
@@ -1328,20 +1374,28 @@ async def update_appointment(
     service_type_data = None
     
     async with get_user_scoped_client(user.access_token) as client:
-        # Validate service_type_id if being updated
-        if "service_type_id" in update_data and update_data["service_type_id"]:
-            service_type_data = await _validate_service_type_id(
-                client, org_id, UUID(update_data["service_type_id"])
-            )
-        
-        # Get current appointment
+        # Get current appointment to get location_id
         current = await client.select(
             "appointments",
             filters={
                 "appointment_id": str(appointment_id),
                 "organization_id": user.organization_id,
             },
+            limit=1,
         )
+        current_location_id = None
+        if current:
+            current_location_id = current[0].get("location_id")
+            if current_location_id:
+                await ensure_location_access(user, client, str(current_location_id))
+        
+        # Validate service_type_id if being updated
+        if "service_type_id" in update_data and update_data["service_type_id"]:
+            location_id_str = str(current_location_id) if current_location_id else None
+            service_type_data = await _validate_service_type_id(
+                client, org_id, UUID(update_data["service_type_id"]), location_id=location_id_str
+            )
+        
         if not current:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1425,8 +1479,9 @@ async def update_appointment(
             current_service_type_id = update_data.get("service_type_id") or current[0].get("service_type_id")
             if current_service_type_id and not service_type_data:
                 try:
+                    location_id_str = str(current_location_id) if current_location_id else None
                     service_type_data = await _validate_service_type_id(
-                        client, org_id, UUID(str(current_service_type_id))
+                        client, org_id, UUID(str(current_service_type_id)), location_id=location_id_str
                     )
                 except HTTPException:
                     service_type_data = None
@@ -1472,6 +1527,7 @@ async def update_appointment(
             schedule_block_data = {
                 "provider_id": new_provider_id,
                 "organization_id": user.organization_id,
+                "location_id": str(current_location_id) if current_location_id else None,
                 "schedule_date": new_date,
                 "start_time": new_time_obj.isoformat(),
                 "end_time": end_time_obj.isoformat(),
@@ -1499,8 +1555,10 @@ async def update_appointment(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Appointment not found"
             )
 
-        # Fetch service types map for response enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types map for response enrichment (with location_id if available)
+        apt_location_id = appointments[0].get("location_id")
+        location_id_str = str(apt_location_id) if apt_location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
 
     log_audit(
         user,
@@ -1621,8 +1679,10 @@ async def cancel_appointment(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Appointment not found"
             )
 
-        # Fetch service types map for response enrichment
-        service_types_map = await _fetch_service_types_map(client, org_id)
+        # Fetch service types map for response enrichment (with location_id if available)
+        apt_location_id = appointments[0].get("location_id")
+        location_id_str = str(apt_location_id) if apt_location_id else None
+        service_types_map = await _fetch_service_types_map(client, org_id, location_id=location_id_str)
 
     log_audit(
         user,
@@ -1659,5 +1719,394 @@ async def cancel_appointment(
         entity_id=str(appointment_id),
     )
 
+    # Send cancellation notification (background task)
+    try:
+        # Fetch patient and organization details for notification
+        async with get_user_scoped_client(user.access_token) as client:
+            patient_id = apt_data.get("patient_id")
+            patients = await client.select(
+                "patients",
+                filters={"patient_id": str(patient_id)},
+                limit=1,
+            ) if patient_id else []
+            
+            patient = patients[0] if patients else {}
+            
+            # Fetch organization details
+            orgs = await client.select(
+                "organizations",
+                filters={"organization_id": org_id},
+                limit=1,
+            )
+            org = orgs[0] if orgs else {}
+            
+            # Fetch service type name
+            service_type_name = result.service_type.name if result.service_type else None
+            
+            from app.utils.event_notifications import send_appointment_cancellation_notification
+            await send_appointment_cancellation_notification(
+                appointment_id=str(appointment_id),
+                organization_id=org_id,
+                patient_id=str(patient_id) if patient_id else "",
+                patient_name=patient.get("full_name", "Patient"),
+                patient_phone=patient.get("phone"),
+                patient_email=patient.get("email"),
+                appointment_date=str(apt_data.get("appointment_date")),
+                appointment_time=str(apt_data.get("appointment_time", "")),
+                service_name=service_type_name,
+                practice_name=org.get("name"),
+                practice_phone=org.get("phone"),
+                org_twilio_phone=org.get("twilio_phone_number"),
+                cancellation_reason=None,  # Could add reason field later
+                send_sms=True,
+                send_email=True,
+            )
+    except Exception as e:
+        logger.warning(f"Failed to send cancellation notification: {e}")
+
     return result
+
+
+# =============================================================================
+# PUBLIC PATIENT VERIFICATION ENDPOINTS (No Auth Required)
+# =============================================================================
+
+class RequestVerificationRequest(BaseModel):
+    """Request body for requesting verification code."""
+    # No fields needed - appointment_id comes from URL path
+
+
+class RequestVerificationResponse(BaseModel):
+    """Response for verification code request."""
+    success: bool
+    message: str
+    masked_email: Optional[str] = None
+    expires_in_minutes: int = 10
+
+
+class VerifyCodeRequest(BaseModel):
+    """Request body for verifying code."""
+    code: str = Field(description="6-digit verification code", min_length=6, max_length=6)
+
+
+class VerifyCodeResponse(BaseModel):
+    """Response for successful verification - returns appointment details."""
+    success: bool
+    message: str
+    appointment: Optional[AppointmentDetail] = None
+
+
+def _mask_email(email: str) -> str:
+    """Mask email for display (e.g., j***n@g***.com)."""
+    if not email or "@" not in email:
+        return "***@***.***"
+    
+    local, domain = email.split("@", 1)
+    domain_parts = domain.rsplit(".", 1)
+    
+    # Mask local part
+    if len(local) <= 2:
+        masked_local = local[0] + "***"
+    else:
+        masked_local = local[0] + "***" + local[-1]
+    
+    # Mask domain
+    if len(domain_parts) == 2:
+        domain_name, tld = domain_parts
+        if len(domain_name) <= 2:
+            masked_domain = domain_name[0] + "***"
+        else:
+            masked_domain = domain_name[0] + "***"
+        return f"{masked_local}@{masked_domain}.{tld}"
+    
+    return f"{masked_local}@***.***"
+
+
+@router.post("/{appointment_id}/request-verification", response_model=RequestVerificationResponse)
+async def request_appointment_verification(
+    appointment_id: UUID,
+):
+    """
+    Request a verification code to view appointment details.
+    
+    This is a PUBLIC endpoint (no auth required).
+    Sends a 6-digit verification code to the patient's email.
+    
+    The frontend should:
+    1. Call this endpoint when the patient verification page loads
+    2. Display a message saying "We've sent a code to your email"
+    3. Show an input field for the code
+    4. Call /appointments/{id}/verify-code with the entered code
+    """
+    from app.utils.verification import (
+        create_email_verification_code,
+        send_verification_email,
+        normalize_email,
+    )
+    from app.utils.email import is_email_configured
+    
+    async with get_admin_scoped_client() as client:
+        # Fetch appointment
+        appointments = await client.select(
+            "appointments",
+            filters={"appointment_id": str(appointment_id)},
+            limit=1,
+        )
+        
+        if not appointments:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Appointment not found",
+            )
+        
+        apt_data = appointments[0]
+        patient_id = apt_data.get("patient_id")
+        org_id = apt_data.get("organization_id")
+        
+        if not patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Appointment has no associated patient",
+            )
+        
+        # Fetch patient email
+        patients = await client.select(
+            "patients",
+            filters={"patient_id": str(patient_id)},
+            limit=1,
+        )
+        
+        if not patients:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Patient not found",
+            )
+        
+        patient = patients[0]
+        patient_email = patient.get("email")
+        patient_name = patient.get("full_name", "")
+        
+        if not patient_email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Patient has no email on file. Please contact the office.",
+            )
+        
+        normalized = normalize_email(patient_email)
+        if not normalized:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid patient email format",
+            )
+        
+        # Check if email is configured
+        if not is_email_configured():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Email service is not configured",
+            )
+        
+        # Fetch organization for practice name
+        practice_name = None
+        if org_id:
+            orgs = await client.select(
+                "organizations",
+                filters={"organization_id": str(org_id)},
+                limit=1,
+            )
+            if orgs:
+                practice_name = orgs[0].get("name")
+        
+        # Create verification code
+        try:
+            pin, expires_at = await create_email_verification_code(
+                email=patient_email,
+                context="appointment_view",
+                entity_id=appointment_id,
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
+            )
+        
+        # Send verification email
+        success, message = await send_verification_email(
+            email=patient_email,
+            pin=pin,
+            context="appointment_view",
+            practice_name=practice_name,
+            patient_name=patient_name,
+            appointment_date=str(apt_data.get("appointment_date", "")),
+            appointment_time=str(apt_data.get("appointment_time", "")),
+        )
+        
+        if not success:
+            logger.error(f"Failed to send verification email: {message}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to send verification code. Please try again.",
+            )
+        
+        logger.info(f"Sent appointment verification code to {_mask_email(patient_email)} for appointment {appointment_id}")
+        
+        return RequestVerificationResponse(
+            success=True,
+            message="Verification code sent to your email",
+            masked_email=_mask_email(patient_email),
+            expires_in_minutes=10,
+        )
+
+
+@router.post("/{appointment_id}/verify-code", response_model=VerifyCodeResponse)
+async def verify_appointment_code(
+    appointment_id: UUID,
+    data: VerifyCodeRequest,
+):
+    """
+    Verify code and return appointment details.
+    
+    This is a PUBLIC endpoint (no auth required).
+    Validates the verification code and returns full appointment details.
+    
+    The frontend should:
+    1. Call this endpoint with the code entered by the patient
+    2. On success, display the appointment details
+    3. On failure, show the error message and allow retry
+    """
+    from app.utils.verification import verify_email_verification_code
+    
+    async with get_admin_scoped_client() as client:
+        # Fetch appointment first to get patient email
+        appointments = await client.select(
+            "appointments",
+            filters={"appointment_id": str(appointment_id)},
+            limit=1,
+        )
+        
+        if not appointments:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Appointment not found",
+            )
+        
+        apt_data = appointments[0]
+        patient_id = apt_data.get("patient_id")
+        org_id = apt_data.get("organization_id")
+        location_id = apt_data.get("location_id")
+        
+        if not patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Appointment has no associated patient",
+            )
+        
+        # Fetch patient email
+        patients = await client.select(
+            "patients",
+            filters={"patient_id": str(patient_id)},
+            limit=1,
+        )
+        
+        if not patients:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Patient not found",
+            )
+        
+        patient = patients[0]
+        patient_email = patient.get("email")
+        
+        if not patient_email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Patient has no email on file",
+            )
+        
+        # Verify the code
+        success, error = await verify_email_verification_code(
+            email=patient_email,
+            code=data.code,
+            context="appointment_view",
+            entity_id=appointment_id,
+            mark_as_used=True,
+        )
+        
+        if not success:
+            return VerifyCodeResponse(
+                success=False,
+                message=error or "Invalid verification code",
+                appointment=None,
+            )
+        
+        # Code verified - build full appointment response
+        # Fetch service types for enrichment
+        location_id_str = str(location_id) if location_id else None
+        service_types_map = await _fetch_service_types_map(client, str(org_id), location_id=location_id_str)
+        
+        # Build patient data
+        patient_data = AppointmentPatient(
+            patient_id=patient["patient_id"],
+            full_name=patient.get("full_name", "Unknown"),
+            email=patient.get("email"),
+            phone=patient.get("phone"),
+            date_of_birth=patient.get("date_of_birth"),
+            address=patient.get("address"),
+            insurance_provider=patient.get("insurance_provider"),
+            insurance_id=patient.get("insurance_id"),
+            notes=patient.get("notes"),
+        )
+        
+        # Fetch provider info (optional)
+        provider_id = apt_data.get("provider_id")
+        provider_name = None
+        if provider_id:
+            providers = await client.select(
+                "providers",
+                filters={"provider_id": str(provider_id)},
+                limit=1,
+            )
+            if providers:
+                provider_name = providers[0].get("full_name")
+        
+        # Fetch location info (optional)
+        location_name = None
+        if location_id:
+            locations = await client.select(
+                "locations",
+                filters={"location_id": str(location_id)},
+                limit=1,
+            )
+            if locations:
+                location_name = locations[0].get("name")
+        
+        # Enrich appointment with service type
+        enriched_apt = _enrich_appointment_with_service_type(apt_data, service_types_map)
+        
+        # Build response
+        appointment_detail = AppointmentDetail(
+            appointment_id=enriched_apt.appointment_id,
+            organization_id=enriched_apt.organization_id,
+            patient_id=enriched_apt.patient_id,
+            provider_id=enriched_apt.provider_id,
+            appointment_date=enriched_apt.appointment_date,
+            appointment_time=enriched_apt.appointment_time,
+            service_type_id=enriched_apt.service_type_id,
+            service_type=enriched_apt.service_type,
+            service_type_legacy=enriched_apt.service_type_legacy,
+            agent_id=enriched_apt.agent_id,
+            location_id=location_id,
+            status=enriched_apt.status,
+            created_at=enriched_apt.created_at,
+            patient=patient_data,
+            call=None,  # Don't expose call details to patients
+        )
+        
+        logger.info(f"Patient verified appointment {appointment_id} via email code")
+        
+        return VerifyCodeResponse(
+            success=True,
+            message="Verification successful",
+            appointment=appointment_detail,
+        )
 
